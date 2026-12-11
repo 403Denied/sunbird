@@ -305,6 +305,26 @@ const CHANNEL: &str = concat!(
 const MESSAGE: &str =
    "SELECT v FROM messages WHERE k = (SELECT k FROM messages WHERE k GLOB '*:' || ?1 LIMIT 1)";
 
+/// Who holds a channel, from the `<guild>:<channel>` key Phoenix keeps it
+/// under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelHolder {
+   /// A DM or group DM, kept under server zero.
+   Dm,
+   Guild(u64),
+}
+
+fn holder_of_key(key: &str, channel: u64) -> Option<ChannelHolder> {
+   let (guild, rest) = key.split_once(':')?;
+   if rest.parse::<u64>().ok()? != channel {
+      return None;
+   }
+   match guild.parse::<u64>().ok()? {
+      0 => Some(ChannelHolder::Dm),
+      guild => Some(ChannelHolder::Guild(guild)),
+   }
+}
+
 fn channel_row(database: &Path, channel: u64) -> Option<Rows> {
    let id = format!("{channel:020}");
    query(database, CHANNEL, std::slice::from_ref(&id))
@@ -315,17 +335,27 @@ fn channel_row(database: &Path, channel: u64) -> Option<Rows> {
             "SELECT k, v FROM channels WHERE k GLOB '*:' || ? LIMIT 1",
             &[id],
          )
+         .inspect_err(|fallback_err| log::warn!("store: channel lookup fallback: {fallback_err}"))
       })
       .ok()
+}
+
+/// Who holds `channel` within `database`, from the `<guild>:<channel>` key
+/// Phoenix keeps it under, or `None` when the cache has no row for it.
+#[must_use]
+pub fn channel_holder_in(database: &Path, channel: u64) -> Option<ChannelHolder> {
+   let rows = channel_row(database, channel)?;
+   holder_of_key(rows.first("k")?.text()?, channel)
 }
 
 /// The guild `channel` is in within `database`, from the `<guild>:<channel>`
 /// key Phoenix keeps it under, where DMs have guild 0.
 #[must_use]
 pub fn channel_guild_in(database: &Path, channel: u64) -> Option<u64> {
-   let rows = channel_row(database, channel)?;
-   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
-   (guild != 0).then_some(guild)
+   match channel_holder_in(database, channel)? {
+      ChannelHolder::Guild(guild) => Some(guild),
+      ChannelHolder::Dm => None,
+   }
 }
 
 /// The guild `channel` is in, from the `<guild>:<channel>` key Phoenix keeps
@@ -600,6 +630,20 @@ mod tests {
       assert_eq!(v(CHANNEL, 44), None);
       assert_eq!(v(MESSAGE, 100).as_deref(), Some("message"));
       assert_eq!(v(MESSAGE, 42), None);
+      assert_eq!(
+         holder_of_key(
+            &format!("{:020}:{:020}", 112_233_445_566_778_899_u64, 7_u64),
+            7
+         ),
+         Some(ChannelHolder::Guild(112_233_445_566_778_899))
+      );
+      assert_eq!(
+         holder_of_key(&format!("{:020}:{:020}", 0, 7), 7),
+         Some(ChannelHolder::Dm)
+      );
+      assert_eq!(holder_of_key(&format!("{:020}:{:020}", 1, 7), 8), None);
+      assert_eq!(holder_of_key("garbage", 7), None);
+      assert_eq!(holder_of_key("x:7", 7), None);
       let plan = sqlite(&db, &format!("EXPLAIN QUERY PLAN {MESSAGE}"), &[
          String::new(),
       ])
