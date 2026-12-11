@@ -2002,6 +2002,110 @@ fn row_handler(ix: &Index<'_>, boxing: usize) -> Option<usize> {
    None
 }
 
+/// The menu a message search result opens: Discord's own short one (Pin,
+/// Mark Unread, Copy Message Link, Delete), built on the result's message.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct SearchResultMenu {
+   /// `fn(sret, &Message, ..) -> Vec<MenuItem>`, the message in the first
+   /// argument after the return slot.
+   pub build:             usize,
+   /// `Message::id`, next to the `Message::channel_id` the message menu
+   /// located.
+   pub message_id_offset: usize,
+}
+
+/// Callers the search result menu builder may have, so a shared helper is
+/// never hooked.
+#[cfg(desktop_locators)]
+const SEARCH_CALLERS: std::ops::RangeInclusive<usize> = 1..=2;
+
+/// Steps of the search result menu's head that reach its message's ids.
+#[cfg(desktop_locators)]
+const SEARCH_HEAD: usize = 160;
+
+/// [`SearchResultMenu`], from the one function that panics in
+/// `nav/menus/message_search.rs` and loads the Mark Unread and Copy Message
+/// Link label keys.
+///
+/// - Its rows go through a push copying `item_size` bytes, the message menu's
+///   `MenuItem`, and the groups are flattened into the `Vec<MenuItem>` it
+///   returns, so rows append to its return slot as on the message menu.
+/// - It reads `channel_id` off the message in its first argument, and the id is
+///   the one word next to it the head also reads.
+#[cfg(desktop_locators)]
+pub fn search_result_menu(
+   ix: &Index<'_>,
+   item_size: usize,
+   channel_offset: usize,
+) -> Found<SearchResultMenu> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the search result menu is x86-64 only".to_owned());
+   }
+   let message = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+   let func = ix
+      .source("nav/menus/message_search.rs")
+      .and(&ix.literal(b"MARK_UNREAD"))
+      .and(&ix.literal(b"COPY_MESSAGE_LINK"))
+      .one("the search result menu builder")?;
+   let build = func.start;
+   let callers = func.callers().len();
+   if !SEARCH_CALLERS.contains(&callers) {
+      return Err(format!(
+         "the search result menu builder has {callers} callers, not {SEARCH_CALLERS:?}"
+      ));
+   }
+   crate::locate::hookable(ix, build)?;
+   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+      return Err("the search result menu takes more than eight arguments".to_owned());
+   }
+
+   let mut counts = HashMap::<usize, usize>::new();
+   for callee in func.calls() {
+      *counts.entry(callee).or_default() += 1;
+   }
+   let pushes = counts.iter().any(|(&callee, &count)| {
+      count >= 3 && VecPush::decode(ix, callee).is_ok_and(|push| push.size() == item_size)
+   });
+   if !pushes {
+      return Err(format!(
+         "the search result menu {build:#x} pushes no {item_size:#x}-byte MenuItem"
+      ));
+   }
+
+   let steps = func.flat_steps();
+   let head = &steps[..steps.len().min(SEARCH_HEAD)];
+   let mut read = HashSet::new();
+   flow::follow(ix.isa, head, message, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && holds(base)
+         && let Ok(offset) = usize::try_from(offset)
+      {
+         read.insert(offset);
+      }
+   });
+   if !read.contains(&channel_offset) {
+      return Err(format!(
+         "the search result menu {build:#x} reads no channel id at +{channel_offset:#x}"
+      ));
+   }
+   let ids = [channel_offset.checked_sub(8), Some(channel_offset + 8)]
+      .into_iter()
+      .flatten()
+      .filter(|at| read.contains(at))
+      .collect::<Vec<_>>();
+   let message_id_offset = only(ids, "the search result message id")?;
+   Ok(SearchResultMenu {
+      build,
+      message_id_offset,
+   })
+}
+
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its
 /// name in this list.
 ///

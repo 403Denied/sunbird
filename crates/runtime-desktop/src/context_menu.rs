@@ -231,6 +231,8 @@ static DROPDOWN_ITEMS_ORIG: OnceLock<DropdownItemsFn> = OnceLock::new();
 static DROPDOWN_CLICK_ORIG: OnceLock<DropdownClickFn> = OnceLock::new();
 #[cfg(x86_desktop)]
 static DROPDOWN_ROWS: OnceLock<ItemRows> = OnceLock::new();
+/// The search result menu's original builder and `Message::id`'s offset.
+static SEARCH_MENU: OnceLock<(BuildMenuFn, usize)> = OnceLock::new();
 /// The id prefix of the rows [`menu_item`] makes, short enough that
 /// `smol_str` keeps the whole id inline.
 const ITEM_ID: &str = "sb-";
@@ -949,6 +951,85 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    install_status_menu(image, ix);
    #[cfg(x86_desktop)]
    install_dropdown(image, ix);
+   install_search_menu(image, ix);
+}
+
+/// Hooks the menu message search results open, which gets the message menu's
+/// plugin rows. Its rows are the message menu's `MenuItem`s, so the message
+/// menu's constructors make them.
+fn install_search_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let menu = match crate::located::SEARCH_RESULT_MENU.get(ix) {
+      Ok(menu) => menu,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, no rows on search results");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute; the builder
+   // returns `Vec<MenuItem>` through its return slot and takes at most eight
+   // arguments, which `menu::search_result_menu` checked, and the detour
+   // forwards all eight.
+   if let Some(orig) = unsafe {
+      crate::hook::<BuildMenuFn>(
+         image,
+         menu.build,
+         search_menu_detour as *const () as usize,
+         "desktop context menu: search result menu hook failed",
+      )
+   } {
+      let _ = SEARCH_MENU.set((orig, menu.message_id_offset));
+      log::info!(
+         "desktop context menu: hooked the search result menu @ {:#x} (id +{:#x})",
+         menu.build,
+         menu.message_id_offset,
+      );
+   }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn search_menu_detour(
+   sret: *mut RawMenuVec,
+   message: *const c_void,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut RawMenuVec {
+   let Some(&(orig, id_at)) = SEARCH_MENU.get() else {
+      return sret;
+   };
+   // Read before the builder runs, which may drop the message.
+   let target = MENU_SYMS
+      .get()
+      .filter(|_| active(MenuTarget::Message) > 0 && !message.is_null())
+      .and_then(|syms| {
+         let message = message.cast::<u8>();
+         // SAFETY: `message` is the live `Message` the result is for; both
+         // offsets were decoded from builders that read them off it.
+         let (id, channel) = unsafe {
+            let id = message.add(id_at).cast::<u64>().read_unaligned();
+            if id == 0 {
+               return None;
+            }
+            remember_message(message, id);
+            let channel = message
+               .add(syms.channel_id_offset)
+               .cast::<u64>()
+               .read_unaligned();
+            (id, channel)
+         };
+         Some((syms, Target::Message { id, channel }))
+      });
+   // SAFETY: forwards all arguments verbatim to the original menu builder.
+   let out = unsafe { orig(sret, message, a2, a3, s0, s1, s2, s3) };
+   if let Some((syms, target)) = target
+      && !sret.is_null()
+   {
+      let _ = std::panic::catch_unwind(|| add_rows(syms, sret, target));
+   }
+   out
 }
 
 #[allow(clippy::too_many_arguments)]

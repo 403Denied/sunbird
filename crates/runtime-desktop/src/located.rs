@@ -121,6 +121,7 @@ use phoenix_sigs::{
          self,
          MarkRead,
          MessageMenu,
+         SearchResultMenu,
          SubmenuLayout,
          TargetMenus,
       },
@@ -321,6 +322,13 @@ pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
          .items
          .ok_or("the server menu is made of message menu items")?;
       menu::server_dropdown(ix, items.new)
+   });
+pub static SEARCH_RESULT_MENU: Locator<SearchResultMenu> =
+   Locator::new("menu::search_result_menu", |ix| {
+      // The `MenuItem` stride and `Message::channel_id` come from the message
+      // menu, which is located and cached already.
+      let message = MESSAGE_CONTEXT_MENU.get(ix)?;
+      menu::search_result_menu(ix, message.layout.size, message.message_channel_offset)
    });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(x86_desktop)]
@@ -616,6 +624,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &STATUS_MENU,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
+      &SEARCH_RESULT_MENU,
       &DM_ROW,
       #[cfg(x86_desktop)]
       &PROFILE_NAME,
