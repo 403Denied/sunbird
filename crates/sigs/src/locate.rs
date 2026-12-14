@@ -1270,6 +1270,20 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "mention hover",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            let style = mention_color::mention_style(ix)?;
+            let found = mention_color::mention_hover(ix, &style)?;
+            Ok(format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "message fade",
       families: DESKTOP,
       run:      |ix| {

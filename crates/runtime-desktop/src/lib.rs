@@ -447,6 +447,57 @@ pub(crate) unsafe fn hook_call<F: Copy>(
    unsafe { typed(image.hook_call(site, &[], detour), what) }
 }
 
+/// Points each call at a site in `calls` to its detour, through an island
+/// running `prefix` as in [`Image::hook_call`], and returns the calls' original
+/// targets, or points none of them: when one fails, the calls already pointed
+/// get their own bytes back, and their islands stay unused.
+///
+/// # Safety
+///
+/// As [`Image::hook_call`] for each call, and the caller types each target.
+#[cfg(x86_desktop)]
+pub(crate) unsafe fn hook_calls<const N: usize>(
+   image: &Image<'static>,
+   calls: [(usize, usize); N],
+   prefix: &[u8],
+   what: &str,
+) -> Option<[usize; N]> {
+   /// The most bytes a call hook rewrites, a `call [rip + slot]`.
+   const CALL_MOST: usize = 6;
+   let saved = calls
+      .iter()
+      .map(|&(site, _)| {
+         image
+            .read(site, CALL_MOST)
+            .or_else(|| image.read(site, CALL_MOST - 1))
+            .map(<[u8]>::to_vec)
+      })
+      .collect::<Option<Vec<_>>>();
+   let Some(saved) = saved else {
+      log::warn!("{what}: a call site is not mapped");
+      return None;
+   };
+   let mut targets = [0; N];
+   for (at, &(site, detour)) in calls.iter().enumerate() {
+      // SAFETY: forwarded from the caller.
+      match unsafe { image.hook_call(site, prefix, detour) } {
+         Ok(target) => targets[at] = target,
+         Err(err) => {
+            log::warn!("{what}: {err}");
+            for (&(site, _), bytes) in calls[..at].iter().zip(&saved) {
+               // SAFETY: the call's own bytes, written back before Discord's
+               // threads reach it.
+               if let Err(err) = unsafe { image.write_code(site, bytes) } {
+                  log::error!("{what}: restoring the call @ {site:#x}: {err}");
+               }
+            }
+            return None;
+         },
+      }
+   }
+   Some(targets)
+}
+
 /// Hooks an sret function `target` with `detour` (written in the x86-64
 /// convention where the return slot is the first argument) and returns the
 /// trampoline as `F`, wrapping both ends with arm64 sret thunks on macOS.

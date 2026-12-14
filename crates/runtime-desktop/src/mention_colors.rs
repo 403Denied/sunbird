@@ -7,20 +7,46 @@
 //! mention run whose link names a user a plugin colored becomes a colored role
 //! run, so Discord draws its pill in that color, and still falls back to the
 //! theme colors when the user turned role colors off.
+//!
+//! Discord hovers every mention but a role's with a dot in a fixed blue, so
+//! the layout's hover for a run recolored here is swapped for the shade of its
+//! color that a role mention with a dot hovers in.
 
-use std::sync::OnceLock;
+use std::{
+   cell::Cell,
+   sync::OnceLock,
+};
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::mention_color::{
    self,
+   MentionHover,
    MentionStyle,
 };
 
 /// `fn(out: &mut Style, tree: &Tree, offset: usize) -> &mut Style`.
 type StyleAtFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u8;
 
+/// `fn(element, built, hover: &Hover) -> element`, applying a run's hover.
+type ApplyHoverFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
+/// `fn(out: &mut Option<Hsla>, cx, 1, 0xRRGGBB) -> out`.
+type RoleColorFn = unsafe extern "C" fn(*mut u8, *const u8, u32, u32) -> *mut u8;
+/// `fn(out: &mut Hsla, color: &Hsla, true) -> out`.
+type ShadeFn = unsafe extern "C" fn(*mut u8, *const u8, bool) -> *mut u8;
+
 static STYLE_AT: OnceLock<StyleAtFn> = OnceLock::new();
 static FOUND: OnceLock<MentionStyle> = OnceLock::new();
+static APPLY_HOVER: OnceLock<(ApplyHoverFn, MentionHover)> = OnceLock::new();
+
+std::thread_local! {
+   /// The style copy the layout on this thread last recolored, until the next
+   /// copy into the same place, which the run's hover reads after it.
+   static RECOLORED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Discord's `Hsla`, four `f32`s it reads aligned.
+#[repr(C, align(16))]
+struct Hsla([u8; 16]);
 
 /// Links one body is searched through, so a broken tree cannot stall a frame.
 const MAX_LINKS: usize = 4096;
@@ -35,46 +61,148 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   let hover = match crate::located::get("mention_color::mention_hover", || {
+      mention_color::mention_hover(ix, &found)
+   }) {
+      Ok(hover) => hover,
+      Err(err) => {
+         log::warn!("mention colors: {err}");
+         return;
+      },
+   };
+   // A recolored run without its hover would hover in Discord's blue, so both
+   // calls are hooked or neither. Only the markup layout's calls are, since
+   // other surfaces share the style copy.
+   let calls = [
+      (found.site, style_at_detour as *const () as usize),
+      (hover.site, apply_hover_detour as *const () as usize),
+   ];
+   // SAFETY: runs before Discord's threads; each detour takes its call's
+   // arguments.
+   let Some([style_at, apply_hover]) =
+      (unsafe { crate::hook_calls(image, calls, &[], "mention colors") })
+   else {
+      return;
+   };
+   // SAFETY: the calls' own targets, with the ABIs the locator matched at
+   // them.
+   let (style_at, apply_hover) = unsafe {
+      (
+         std::mem::transmute::<usize, StyleAtFn>(style_at),
+         std::mem::transmute::<usize, ApplyHoverFn>(apply_hover),
+      )
+   };
+   let _ = STYLE_AT.set(style_at);
+   let _ = APPLY_HOVER.set((apply_hover, hover));
    let _ = FOUND.set(found);
-   let detour = style_at_detour as *const () as usize;
-   // SAFETY: runs before Discord's threads; `detour` has the style copy's ABI.
-   // Only the markup layout's call is hooked, since other surfaces share the
-   // copy.
-   if let Some(orig) =
-      unsafe { crate::hook_call::<StyleAtFn>(image, found.site, detour, "mention colors") }
-   {
-      let _ = STYLE_AT.set(orig);
-      log::info!("mention colors: hooked style copy @ {:#x}", found.site);
+   log::info!(
+      "mention colors: hooked style copy @ {:#x}, hover @ {:#x}",
+      found.site,
+      hover.site
+   );
+}
+
+unsafe extern "C" fn apply_hover_detour(
+   element: *mut u8,
+   built: *mut u8,
+   hover: *mut u8,
+) -> *mut u8 {
+   let (orig, found) = APPLY_HOVER.wait();
+   if !hover.is_null() {
+      // SAFETY: `hover` is the run's hover in the layout's frame, which holds
+      // the run's style and `cx` at the offsets the locator read.
+      unsafe { shade_hover(found, hover) };
+   }
+   // SAFETY: forwards the call's own arguments.
+   unsafe { orig(element, built, hover) }
+}
+
+/// Swaps Discord's blue hover of a run recolored here for the shade of its
+/// color, as Discord shades a role mention with a dot.
+///
+/// # Safety
+///
+/// `hover` is the run's hover in the layout's frame, laid out as in `found`.
+unsafe fn shade_hover(found: &MentionHover, hover: *mut u8) {
+   let Some(style) = FOUND.get() else {
+      return;
+   };
+   let run = hover.wrapping_offset(found.style_from);
+   let recolored = RECOLORED.with(Cell::get);
+   if recolored == 0 || run.addr() != recolored {
+      return;
+   }
+   // SAFETY: the hover's tag, the run's style and `cx` are in the frame.
+   let (tag, rgb, cx) = unsafe {
+      (
+         hover.cast::<u32>().read_unaligned(),
+         run.add(style.color).cast::<u32>().read_unaligned(),
+         hover
+            .wrapping_offset(found.cx_from)
+            .cast::<*const u8>()
+            .read_unaligned(),
+      )
+   };
+   if tag != found.tag_blue || rgb == 0 || cx.is_null() {
+      return;
+   }
+   // SAFETY: the locator matched both functions' signatures at Discord's own
+   // calls; `color` holds an `Option<Hsla>` (a `u32` tag, then the color).
+   let role_color = unsafe { std::mem::transmute::<usize, RoleColorFn>(found.role_color) };
+   // SAFETY: as above.
+   let shade = unsafe { std::mem::transmute::<usize, ShadeFn>(found.shade) };
+   let mut color = [0u8; 20];
+   // SAFETY: `color` has room for the option, `cx` is the layout's own.
+   unsafe { role_color(color.as_mut_ptr(), cx, 1, rgb) };
+   if color[..4] != 1u32.to_ne_bytes() {
+      return;
+   }
+   let mut hsla = Hsla([0; 16]);
+   hsla.0.copy_from_slice(&color[4..]);
+   // SAFETY: the shade goes where Discord's role path writes it, and the tag
+   // and flag are set as that path sets them.
+   unsafe {
+      shade(hover.add(found.shade_at), hsla.0.as_ptr(), true);
+      hover.cast::<u32>().write_unaligned(found.tag_role);
+      hover.add(found.flag_at).write(0);
    }
 }
 
 unsafe extern "C" fn style_at_detour(out: *mut u8, tree: *const u8, offset: usize) -> *mut u8 {
    // SAFETY: forwards to Discord's style copy with its own arguments.
    let ret = unsafe { STYLE_AT.wait()(out, tree, offset) };
-   if let Some(found) = FOUND.get() {
-      // SAFETY: `out` now holds the copied style and `tree` is the body tree
-      // Discord passed, both laid out as the locator found.
-      unsafe { recolor(found, out, tree, offset) };
-   }
+   // SAFETY: `out` now holds the copied style and `tree` is the body tree
+   // Discord passed, both laid out as the locator found.
+   let recolored = FOUND
+      .get()
+      .is_some_and(|found| unsafe { recolor(found, out, tree, offset) });
+   RECOLORED.with(|last| {
+      if recolored {
+         last.set(out.addr());
+      } else if last.get() == out.addr() {
+         last.set(0);
+      }
+   });
    ret
 }
 
 /// Turns the plain mention run at `offset` into a colored role run when its
-/// link names a user that a message accessory colors.
+/// link names a user that a message accessory colors, returning whether it
+/// did.
 ///
 /// # Safety
 ///
 /// `out` is the style the copy just wrote and `tree` the tree it read, with the
 /// fields at the offsets in `found`.
-unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: usize) {
+unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: usize) -> bool {
    let message = crate::accessories::current_rendering_message_id();
    if message == 0 || !crate::accessories::active() {
-      return;
+      return false;
    }
    // SAFETY: the kind is a u32 inside the copied style.
    let kind = unsafe { out.add(found.kind).cast::<u32>().read_unaligned() };
    if kind != found.plain {
-      return;
+      return false;
    }
    // SAFETY: the links Vec's pointer and length sit in the tree.
    let (links, count) = unsafe {
@@ -84,7 +212,7 @@ unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: u
       )
    };
    if links.is_null() || found.link_size < 8 {
-      return;
+      return false;
    }
    let Some(link) = (0..count.min(MAX_LINKS))
       .map(|i| {
@@ -102,7 +230,7 @@ unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: u
          (start..end).contains(&offset)
       })
    else {
-      return;
+      return false;
    };
    // The link's action holds the mentioned user's id in one of its words; the
    // range words are offsets, never ids a plugin names.
@@ -114,12 +242,12 @@ unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: u
       .collect::<Vec<_>>();
    let Some(color) = crate::accessories::mention_color(message, |user| words.contains(&user))
    else {
-      return;
+      return false;
    };
    let rgb = color & 0x00FF_FFFF;
    // Discord treats a role color of 0 as none, so black keeps its own colors.
    if rgb == 0 {
-      return;
+      return false;
    }
    // SAFETY: both fields are u32s inside the copied style.
    unsafe {
@@ -128,4 +256,5 @@ unsafe fn recolor(found: &MentionStyle, out: *mut u8, tree: *const u8, offset: u
          .write_unaligned(found.colored);
       out.add(found.color).cast::<u32>().write_unaligned(rgb);
    }
+   true
 }
