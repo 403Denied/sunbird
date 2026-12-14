@@ -46,6 +46,9 @@ pub unsafe fn rendering(message: *const u8, id: u64) {
    LIVE.write()
       .unwrap_or_else(PoisonError::into_inner)
       .insert(id, (at, json.clone()));
+   if json.is_some() {
+      crate::accessories::row_drawn(id);
+   }
    crate::headers::rendered(id, json.as_deref());
 }
 

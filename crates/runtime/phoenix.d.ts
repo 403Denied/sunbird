@@ -1391,7 +1391,8 @@ declare namespace Phoenix {
 
   interface MessageContext extends UiContext {
     messageId: string;
-    /// The message as Phoenix cached it, when it did.
+    /// The message as Phoenix cached it, when it did. Desktop message accessories get it as the
+    /// row draws it, before Phoenix caches history it loaded, and its `channelId` with it.
     message?: Message;
   }
 

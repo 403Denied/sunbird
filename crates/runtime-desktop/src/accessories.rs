@@ -5,12 +5,15 @@
 //! a text color.
 
 use std::{
+   collections::HashSet,
    ffi::c_void,
    ptr,
    sync::{
       Arc,
       LazyLock,
+      Mutex,
       OnceLock,
+      PoisonError,
       RwLock,
       atomic::{
          AtomicBool,
@@ -338,6 +341,35 @@ pub fn clear_cache() {
    }
 }
 
+/// Messages whose accessories rendered before their row staged the drawn
+/// message, so their renders saw no `message`.
+static UNDRAWN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Undrawn messages kept before starting over.
+const MAX_UNDRAWN: usize = 1024;
+
+/// Notes that `message_id`'s accessories rendered without its drawn message.
+pub fn rendered_undrawn(message_id: u64) {
+   let mut undrawn = UNDRAWN.lock().unwrap_or_else(PoisonError::into_inner);
+   if undrawn.len() >= MAX_UNDRAWN {
+      undrawn.clear();
+   }
+   undrawn.insert(message_id);
+}
+
+/// Renders `message_id`'s accessories again once its row stages the drawn
+/// message, when they rendered without it, so what a render read from
+/// `message` (its mentions' colors, say) is not left out until the next
+/// update.
+pub fn row_drawn(message_id: u64) {
+   if UNDRAWN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .remove(&message_id)
+   {
+      redecorate(Some(message_id));
+   }
+}
+
 /// An explicit update supersedes the previous render and its promises.
 pub fn begin_render(message_id: u64) -> Option<u64> {
    let mut map = CACHE.write().ok()?;
@@ -492,31 +524,37 @@ fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedA
          .collect::<Vec<_>>();
       (!items.is_empty()).then_some(items)
    };
-   if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
-      return cached();
+   if !CACHE.read().is_ok_and(|map| map.contains_key(message_id)) && render_missing(message_id) {
+      // The body's colors were read earlier in this render, so new ones need
+      // another.
+      render.redraw_tint();
    }
-   let revision = CACHE.write().ok().and_then(|mut map| {
+   cached()
+}
+
+/// Renders `message_id`'s accessories when the cache has no entry for it:
+/// inline when the plugin engine is free, else on the worker. True when an
+/// inline render published colors for the message's body.
+fn render_missing(message_id: u64) -> bool {
+   let Some(revision) = CACHE.write().ok().and_then(|mut map| {
       if map.contains_key(message_id) {
          return None;
       }
       map.insert(message_id, CacheEntry::Pending(Vec::new()));
       map.revision(message_id)
-   })?;
+   }) else {
+      return false;
+   };
    let Some(items) = render_now(&SLOW, |engine| {
       crate::js::ui::render_accessories(engine, message_id, revision)
    }) else {
       let _ = ensure_worker().send(message_id);
-      return None;
+      return false;
    };
-   // The body's colors were read earlier in this render, so new ones need
-   // another.
    let recolors = items.iter().any(|item| {
       item.tint.is_some() || item.text_color.is_some() || !item.mention_colors.is_empty()
    });
-   if publish(message_id, items, revision) && recolors {
-      render.redraw_tint();
-   }
-   cached()
+   publish(message_id, items, revision) && recolors
 }
 
 /// Whether message accessories took too long to render inline.
@@ -913,6 +951,15 @@ unsafe extern "C" fn render_row_detour(
             crate::rows::rendering(rc.add(ROW_VALUE.load(Ordering::Relaxed)), message_id);
          }
       }
+   }
+   // Rendered ahead of the row, once its drawn message is staged, so the body
+   // reads the colors a synchronous render gives on this frame.
+   if message_id != 0
+      && WRAPS_ROWS.load(Ordering::Acquire)
+      && active()
+      && !CACHE.read().is_ok_and(|map| map.contains_key(message_id))
+   {
+      let _ = render_missing(message_id);
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
    // SAFETY: forwards all arguments verbatim to the original
