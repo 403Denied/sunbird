@@ -15,7 +15,6 @@ use self::flow::{
    Body,
    Flow,
    Val,
-   decode,
 };
 use crate::{
    Found,
@@ -788,7 +787,7 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, C
          let code = ix
             .function(callee)
             .filter(|func| func.size() <= 1024)
-            .and_then(|func| decode(ix, func))?;
+            .and_then(|func| func.x86_code())?;
          code.iter().enumerate().find_map(|(at, load)| {
             let reg = load.op0_register().full_register();
             let loads_byte = load.op0_kind() == OpKind::Register
@@ -876,7 +875,7 @@ fn accessory_format(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<u8> {
    if func.size() > 256 {
       return None;
    }
-   let body = Body::new(ix, abi, func)?;
+   let body = Body::new(abi, func)?;
    let flow = body.flow(ix);
    let branch = |n: usize, mnemonic| {
       body
@@ -1353,7 +1352,7 @@ fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize
       })
       .filter_map(|(at, c)| {
          let callee = ix.function(c.target?)?;
-         let head = decode(ix, callee)?;
+         let head = callee.x86_code()?;
          let head = &head[..head.iter().position(flow::is_call)?];
          let three = !head.iter().any(|i| {
             (0..i.op_count()).any(|n| {
@@ -1876,7 +1875,7 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
    let mut sizes = Vec::new();
    for func in &small {
       let steps = func.steps();
-      for insn in decode(ix, *func).into_iter().flatten() {
+      for insn in func.x86_code().into_iter().flatten() {
          if insn.mnemonic() != Mnemonic::Imul
             || !matches!(
                insn.op2_kind(),

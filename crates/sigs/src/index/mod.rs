@@ -1032,6 +1032,19 @@ impl<'ix> Func<'ix> {
       op::decode(self.ix.image, self.ix.isa, self.start, self.end)
    }
 
+   /// Every instruction of the function decoded as x86-64, for locators that
+   /// need more of each than its [`Step`]. `None` when its bytes are not
+   /// mapped.
+   #[must_use]
+   pub fn x86_code(&self) -> Option<Vec<iced_x86::Instruction>> {
+      let bytes = self.ix.image.read(self.start, self.size())?;
+      Some(
+         iced_x86::Decoder::with_ip(64, bytes, self.start as u64, iced_x86::DecoderOptions::NONE)
+            .into_iter()
+            .collect(),
+      )
+   }
+
    /// The first `count` steps, decoding no further.
    #[must_use]
    pub fn head(&self, count: usize) -> Vec<Step> {

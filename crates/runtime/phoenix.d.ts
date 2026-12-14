@@ -1500,6 +1500,12 @@ declare namespace Phoenix {
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
   /// `textColor` (32-bit ARGB) mixes into the message's body text color alone, its alpha the
   /// share, on Desktop Phoenix; `tint` wins over it.
+  /// `mentionColors` maps user ids to colors (32-bit ARGB, alpha ignored) for mentions of those
+  /// users in the message's body, drawn the way Discord draws a mention of a colored role (Desktop
+  /// Phoenix on x86-64 only); black, and users with role colors turned off, keep Discord's mention
+  /// colors. Only the first 64 users in the map's key order count. The last accessory naming a user
+  /// wins: the highest `priority`, and among equal priorities the one whose result settled last
+  /// (for promises, the last to resolve).
   /// `icons` are drawn in place of `text` where the client can draw them (member and header
   /// decorations), and `text` shows everywhere else. With `markup`, a message accessory's `text`
   /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
@@ -1512,6 +1518,7 @@ declare namespace Phoenix {
         color?: number;
         tint?: number;
         textColor?: number;
+        mentionColors?: Record<string, number>;
         icons?: RenderedIcon[];
         markup?: boolean;
       }

@@ -74,6 +74,7 @@ use rquickjs::{
 use crate::{
    accessories::{
       self,
+      MentionColor,
       RenderedAccessory,
       Side,
    },
@@ -233,6 +234,7 @@ fn parse_rendered(
          color: None,
          tint: None,
          text_color: None,
+         mention_colors: Vec::new(),
          icons: Vec::new(),
          side: Side::Start,
          header: false,
@@ -260,8 +262,14 @@ fn parse_rendered(
          .ok()
          .flatten()
          .map(to_argb);
+      let mention_colors = message.map_or_else(Vec::new, |_| parse_mention_colors(obj));
       let icons = parse_icons(obj, may_load);
-      if text.is_empty() && tint.is_none() && text_color.is_none() && icons.is_empty() {
+      if text.is_empty()
+         && tint.is_none()
+         && text_color.is_none()
+         && mention_colors.is_empty()
+         && icons.is_empty()
+      {
          return None;
       }
       let markup = message
@@ -273,6 +281,7 @@ fn parse_rendered(
          color,
          tint,
          text_color,
+         mention_colors,
          icons,
          side: Side::Start,
          header: false,
@@ -281,6 +290,29 @@ fn parse_rendered(
    }
    None
 }
+
+/// `mentionColors: { [userId]: argb }`, the first [`MAX_MENTION_COLORS`] of
+/// them in key order, skipping keys that are not user ids.
+fn parse_mention_colors(obj: &Object<'_>) -> Vec<MentionColor> {
+   let Ok(Some(colors)) = obj.get::<_, Option<Object<'_>>>("mentionColors") else {
+      return Vec::new();
+   };
+   colors
+      .props::<String, f64>()
+      .filter_map(Result::ok)
+      .filter_map(|(user, color)| {
+         Some(MentionColor {
+            user_id: user.parse().ok()?,
+            argb:    to_argb(color),
+         })
+      })
+      .take(MAX_MENTION_COLORS)
+      .collect()
+}
+
+/// Users one message accessory colors mentions of, so a plugin cannot make
+/// every mention lookup long.
+const MAX_MENTION_COLORS: usize = 64;
 
 /// `icons: [{ svg | frames, frameMs, color, uri }]`, registered for drawing,
 /// with each `uri` kept where `may_load` allows it. Empty where icons cannot

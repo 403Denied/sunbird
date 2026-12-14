@@ -71,6 +71,8 @@ pub mod mana_theme;
 mod managed;
 mod markup;
 mod members;
+#[cfg(x86_desktop)]
+mod mention_colors;
 mod message;
 #[cfg(x86_desktop)]
 mod message_fade;
@@ -613,6 +615,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("mention_colors", || mention_colors::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_fade", || message_fade::install(&image, &ix));
    feature("call_buttons", || call_buttons::install(&image, &ix));

@@ -7,8 +7,6 @@
 use std::collections::HashMap;
 
 use iced_x86::{
-   Decoder,
-   DecoderOptions,
    FlowControl,
    Instruction,
    InstructionInfoFactory,
@@ -264,15 +262,6 @@ fn dispatches_rax(ix: &Index<'_>, insn: &Instruction) -> bool {
          .is_some_and(|slot| slot as u64 == insn.ip_rel_memory_address())
 }
 
-pub fn decode(ix: &Index<'_>, func: Func<'_>) -> Option<Vec<Instruction>> {
-   let bytes = ix.image.read(func.start, func.size())?;
-   Some(
-      Decoder::with_ip(64, bytes, func.start as u64, DecoderOptions::NONE)
-         .into_iter()
-         .collect(),
-   )
-}
-
 pub fn is_call(insn: &Instruction) -> bool {
    matches!(
       insn.flow_control(),
@@ -281,8 +270,8 @@ pub fn is_call(insn: &Instruction) -> bool {
 }
 
 impl Body {
-   pub fn new(ix: &Index<'_>, abi: Abi, func: Func<'_>) -> Option<Self> {
-      let code = decode(ix, func)?;
+   pub fn new(abi: Abi, func: Func<'_>) -> Option<Self> {
+      let code = func.x86_code()?;
       let (depth, rbp) = depths(&code);
       Some(Self {
          code,
@@ -294,7 +283,7 @@ impl Body {
 
    /// The function holding `at`.
    pub fn at(ix: &Index<'_>, abi: Abi, at: impl TryInto<usize>) -> Option<Self> {
-      Self::new(ix, abi, ix.function(at.try_into().ok()?)?)
+      Self::new(abi, ix.function(at.try_into().ok()?)?)
    }
 
    /// The frame slot `code[n]`'s memory operand addresses, from the entry
