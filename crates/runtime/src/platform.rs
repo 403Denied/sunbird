@@ -1533,6 +1533,13 @@ pub trait Platform: Sync {
 
    fn remove_shortcut(&self, _id: u64) {}
 
+   /// Whether the voice connection panel can show an extra line.
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn show_voice_status(&self, _id: u64, _text: Option<&str>) {}
+
    /// Like [`Self::add_shortcut`] for wasm shortcut `id`, but in any app and
    /// also without Ctrl or Alt, and the focused app still gets the key.
    fn add_global_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {

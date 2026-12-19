@@ -719,6 +719,7 @@ pub enum Event {
    MessageUpdate,
    MessageDelete,
    GuildMemberUpdate,
+   VoiceStateUpdate,
 }
 
 impl Event {
@@ -731,6 +732,7 @@ impl Event {
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
          Self::GuildMemberUpdate => "GUILD_MEMBER_UPDATE",
+         Self::VoiceStateUpdate => "VOICE_STATE_UPDATE",
       }
    }
 }
@@ -2326,6 +2328,12 @@ impl App {
    #[must_use]
    pub fn joins_voice(&self, channel: Channel) -> bool {
       phoenix_runtime::wasm_voice_join(channel.0)
+   }
+
+   /// The line the plugin adds to the voice connection panel.
+   #[must_use]
+   pub fn voice_status(&self) -> Option<String> {
+      RECORDER.voice_status()
    }
 
    /// The panel the plugin draws above the account's own, when it draws one.

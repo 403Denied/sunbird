@@ -195,6 +195,8 @@ impl Found {
 static FOUND: OnceLock<Found> = OnceLock::new();
 /// Why element rules are off for this run.
 static OFF: Mutex<Option<String>> = Mutex::new(None);
+static VOICE_LINES: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+static VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Whether the debug shell is recording the IDs of the containers Discord
 /// lays out.
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -305,6 +307,43 @@ pub fn recorded() -> Recorded {
    }
 }
 
+/// The same layout hook that draws theme pseudo-elements adds voice lines.
+pub fn supports_voice_status() -> bool {
+   supported()
+      && crate::modal::hooked()
+      && crate::mana_theme::is_supported()
+      && crate::gpui::supports_accessories()
+}
+
+pub fn voice_status(id: u64, text: Option<&str>) {
+   let mut lines = VOICE_LINES.lock().unwrap_or_else(PoisonError::into_inner);
+   match text.filter(|text| !text.is_empty()) {
+      Some(line) => {
+         if lines.get(&id).is_some_and(|old| old == line) {
+            return;
+         }
+         lines.insert(id, line.to_owned());
+      },
+      None => {
+         if lines.remove(&id).is_none() {
+            return;
+         }
+      },
+   }
+   let active = !lines.is_empty();
+   let changed = VOICE_ACTIVE.swap(active, Ordering::AcqRel) != active;
+   drop(lines);
+   if changed {
+      crate::mana_theme::request_apply();
+   } else {
+      crate::accessories::invalidate_discord_windows();
+   }
+}
+
+fn debugging() -> bool {
+   RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire)
+}
+
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 fn lensing() -> bool {
    lens::wanted() && supported()
@@ -315,10 +354,9 @@ const fn lensing() -> bool {
    false
 }
 
-/// Whether the debug shell records or paints containers, which needs the
-/// layout hook.
+/// Whether the debug shell or voice panel needs the layout hook.
 fn inspecting() -> bool {
-   (RECORDING.load(Ordering::Acquire) || LIGHTING.load(Ordering::Acquire))
+   (debugging() || VOICE_ACTIVE.load(Ordering::Acquire))
       && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
 }
 

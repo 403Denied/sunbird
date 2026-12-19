@@ -1227,6 +1227,18 @@ impl Platform for Desktop {
       shortcuts::release_wasm(id);
    }
 
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      if elements::supports_voice_status() {
+         Ok(())
+      } else {
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn show_voice_status(&self, id: u64, text: Option<&str>) {
+      elements::voice_status(id, text);
+   }
+
    #[cfg(target_os = "windows")]
    fn add_global_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
       shortcuts::global::hold(shortcuts::global::Holder::Wasm(id), shortcut).map_err(|refused| {

@@ -3,6 +3,7 @@
 
 use std::{
    collections::{
+      BTreeMap,
       BTreeSet,
       VecDeque,
    },
@@ -143,7 +144,8 @@ struct State {
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
-   web:      Vec<(String, Response)>,
+   web:          Vec<(String, Response)>,
+   voice_status: BTreeMap<u64, String>,
    front:    u64,
    switch:   Option<u64>,
    parallel: bool,
@@ -320,7 +322,8 @@ impl Recorder {
             file:     None,
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
-            web:      Vec::new(),
+            web:          Vec::new(),
+            voice_status: BTreeMap::new(),
             front:    ACCOUNT,
             switch:   None,
             parallel: false,
@@ -447,6 +450,10 @@ impl Recorder {
 
    pub fn page(&self) -> Option<(u64, PageSpec)> {
       self.with(|state| state.page.clone())
+   }
+
+   pub fn voice_status(&self) -> Option<String> {
+      self.with(|state| state.voice_status.values().next().cloned())
    }
 
    pub fn panel(&self) -> Option<PanelSpec> {
@@ -964,6 +971,22 @@ impl Platform for Recorder {
    fn remove_shortcut(&self, id: u64) {
       record(format!("remove_shortcut {id:?}"));
       self.free(&format!("shortcut {id}"));
+   }
+
+   fn voice_status(&self) -> Result<(), UiRefusal> {
+      self.asked("voice_status".to_owned(), Host::desktop_ui)
+   }
+
+   fn show_voice_status(&self, id: u64, text: Option<&str>) {
+      record(format!("show_voice_status {id:?} {text:?}"));
+      self.set(format!("voice status {id}"), text.is_some());
+      self.with(|state| {
+         if let Some(text) = text {
+            state.voice_status.insert(id, text.to_owned());
+         } else {
+            state.voice_status.remove(&id);
+         }
+      });
    }
 
    fn show_user_panel(&self, id: u64, panel: Option<&PanelSpec>) {

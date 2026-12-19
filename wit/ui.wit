@@ -483,6 +483,13 @@ interface ui {
       buttons: list<panel-button>,
    }
 
+   /// A line under the channel name in the desktop voice connection panel. Only the first line,
+   /// up to 64 characters, is shown. Dropping it removes the line.
+   resource voice-status {
+      /// Shows `text`, or clears the line on `none` or an empty string.
+      update: func(text: option<string>);
+   }
+
    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
    resource user-panel {
       /// Draws it anew, or hides it until the next `update` with `none`.
@@ -587,6 +594,8 @@ interface ui {
    /// Asks `voice-join-handler.on-voice-join-request` each time the user picks a voice channel
    /// to join on desktop, before Discord connects. Desktop only.
    hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
+   /// A line under the channel name in the desktop voice connection panel. Desktop only.
+   add-voice-status: func() -> result<voice-status, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
