@@ -597,7 +597,7 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
 /// `message_id`'s body, for the mention style detour (called inside
 /// `MessageRow::render`). The last accessory naming the user wins: the
 /// highest priority, and among equal priorities the last to settle.
-#[cfg(x86_desktop)]
+#[cfg(any(x86_desktop, arm64_desktop))]
 pub fn mention_color(message_id: u64, mentioned: impl Fn(u64) -> bool) -> Option<u32> {
    CACHE
       .read()

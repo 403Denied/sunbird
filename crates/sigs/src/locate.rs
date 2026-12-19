@@ -1261,11 +1261,10 @@ pub const LOCATORS: &[Locator] = &[
       name:     "mention colors",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
-         } else {
-            mention_color::mention_style(ix).map(|found| format!("{found:x?}"))
+         if !mention_color::reads(ix) {
+            return Ok("arm64 Windows and Linux not supported yet".to_owned());
          }
+         mention_color::mention_style(ix).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -1273,13 +1272,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "mention hover",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
-         } else {
-            let style = mention_color::mention_style(ix)?;
-            let found = mention_color::mention_hover(ix, &style)?;
-            Ok(format!("{found:x?}"))
+         if !mention_color::reads(ix) {
+            return Ok("arm64 Windows and Linux not supported yet".to_owned());
          }
+         let style = mention_color::mention_style(ix)?;
+         let found = mention_color::mention_hover(ix, &style)?;
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

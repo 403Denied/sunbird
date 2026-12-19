@@ -38,6 +38,8 @@
 //! ..; lea r8, [rbp+hover]; call apply_hover
 //! ```
 
+mod arm64;
+
 use iced_x86::{
    Instruction,
    InstructionInfoFactory,
@@ -47,6 +49,7 @@ use iced_x86::{
    OpKind,
    Register,
 };
+use phoenix_hook::image::Format;
 
 use crate::{
    Found,
@@ -121,10 +124,12 @@ pub struct MentionHover {
    /// `shade(out: &mut Hsla, color: &Hsla, true) -> out`, the hover shade of a
    /// role's color.
    pub shade:      usize,
-   /// The run's style, then the `cx` passed to `role_color`, relative to the
-   /// hover, all in the layout's frame.
+   /// The run's style, then the pointer `role_color`'s `cx` is read from,
+   /// relative to the hover, all in the layout's frame.
    pub style_from: isize,
    pub cx_from:    isize,
+   /// Added to that pointer to make `cx`: arm64 builds pass a field of it.
+   pub cx_offset:  usize,
    /// In the hover: its tag, a `u32` (0 for a role's shade, 1 for Discord's
    /// blue), the shade's offset and a flag byte the role path clears.
    pub tag_role:   u32,
@@ -133,10 +138,20 @@ pub struct MentionHover {
    pub flag_at:    usize,
 }
 
+/// Whether these locators read `ix`'s build: every x86-64 one, and arm64
+/// only as macOS builds it, the one arm64 build they were checked on.
+#[must_use]
+pub fn reads(ix: &Index<'_>) -> bool {
+   ix.isa != Isa::Aarch64 || ix.image.format == Format::MachO
+}
+
 /// Locates where the chat markup's layout builds a run's hover.
 pub fn mention_hover(ix: &Index<'_>, style: &MentionStyle) -> Found<MentionHover> {
+   if !reads(ix) {
+      return Err("arm64 Windows and Linux not supported yet".to_owned());
+   }
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return arm64::mention_hover(ix, style);
    }
    let tree = ix
       .literal(MENTION_PILL)
@@ -322,6 +337,7 @@ fn hover_at(
             shade,
             style_from: from(style_at)?,
             cx_from: from(cx_at)?,
+            cx_offset: 0,
             tag_role: 0,
             tag_blue: 1,
             shade_at: usize::try_from(shade_out - hover).ok()?,
@@ -334,8 +350,11 @@ fn hover_at(
 /// Locates the run style copy in the chat markup's layout and the layout of
 /// what it copies.
 pub fn mention_style(ix: &Index<'_>) -> Found<MentionStyle> {
+   if !reads(ix) {
+      return Err("arm64 Windows and Linux not supported yet".to_owned());
+   }
    if ix.isa == Isa::Aarch64 {
-      return Err("arm64 not supported yet".to_owned());
+      return arm64::mention_style(ix);
    }
    let tree = ix
       .literal(MENTION_PILL)

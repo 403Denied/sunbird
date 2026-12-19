@@ -1503,8 +1503,8 @@ declare namespace Phoenix {
   /// share, on Desktop Phoenix; `tint` wins over it.
   /// `mentionColors` maps user ids to colors (32-bit ARGB, alpha ignored) for mentions of those
   /// users in the message's body, drawn the way Discord draws a mention of a colored role (Desktop
-  /// Phoenix on x86-64 only); black, and users with role colors turned off, keep Discord's mention
-  /// colors. Only the first 64 users in the map's key order count. The last accessory naming a user
+  /// Phoenix on x86-64 and macOS arm64); black, and users with role colors turned off, keep
+  /// Discord's mention colors. Only the first 64 users in the map's key order count. The last accessory naming a user
   /// wins: the highest `priority`, and among equal priorities the one whose result settled last
   /// (for promises, the last to resolve).
   /// `icons` are drawn in place of `text` where the client can draw them (member and header

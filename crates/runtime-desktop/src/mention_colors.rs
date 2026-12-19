@@ -12,6 +12,11 @@
 //! the layout's hover for a run recolored here is swapped for the shade of its
 //! color that a role mention with a dot hovers in.
 
+#[cfg(arm64_desktop)]
+use std::sync::atomic::{
+   AtomicUsize,
+   Ordering,
+};
 use std::{
    cell::Cell,
    sync::OnceLock,
@@ -70,27 +75,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   // A recolored run without its hover would hover in Discord's blue, so both
-   // calls are hooked or neither. Only the markup layout's calls are, since
-   // other surfaces share the style copy.
-   let calls = [
-      (found.site, style_at_detour as *const () as usize),
-      (hover.site, apply_hover_detour as *const () as usize),
-   ];
-   // SAFETY: runs before Discord's threads; each detour takes its call's
-   // arguments.
-   let Some([style_at, apply_hover]) =
-      (unsafe { crate::hook_calls(image, calls, &[], "mention colors") })
-   else {
+   let Some((style_at, apply_hover)) = hook(image, &found, &hover) else {
       return;
-   };
-   // SAFETY: the calls' own targets, with the ABIs the locator matched at
-   // them.
-   let (style_at, apply_hover) = unsafe {
-      (
-         std::mem::transmute::<usize, StyleAtFn>(style_at),
-         std::mem::transmute::<usize, ApplyHoverFn>(apply_hover),
-      )
    };
    let _ = STYLE_AT.set(style_at);
    let _ = APPLY_HOVER.set((apply_hover, hover));
@@ -102,13 +88,139 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    );
 }
 
+/// Hooks the layout's calls to the style copy and the hover, returning their
+/// originals.
+#[cfg(x86_desktop)]
+fn hook(
+   image: &Image<'static>,
+   found: &MentionStyle,
+   hover: &MentionHover,
+) -> Option<(StyleAtFn, ApplyHoverFn)> {
+   // A recolored run without its hover would hover in Discord's blue, so both
+   // calls are hooked or neither. Only the markup layout's calls are, since
+   // other surfaces share the style copy.
+   let calls = [
+      (found.site, style_at_detour as *const () as usize),
+      (hover.site, apply_hover_detour as *const () as usize),
+   ];
+   // SAFETY: runs before Discord's threads; each detour takes its call's
+   // arguments.
+   let [style_at, apply_hover] = unsafe { crate::hook_calls(image, calls, &[], "mention colors") }?;
+   // SAFETY: the calls' own targets, with the ABIs the locator matched at
+   // them.
+   Some(unsafe {
+      (
+         std::mem::transmute::<usize, StyleAtFn>(style_at),
+         std::mem::transmute::<usize, ApplyHoverFn>(apply_hover),
+      )
+   })
+}
+
+/// Return addresses of the layout's own calls, which arm64 hooks at the
+/// callees' entries since it has no call-site hook.
+#[cfg(arm64_desktop)]
+static STYLE_AT_RETURN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(arm64_desktop)]
+static HOVER_RETURN: AtomicUsize = AtomicUsize::new(0);
+
+/// arm64's `role_color` and `shade` return through `x8`, so the hover calls
+/// them through thunks taking the slot first.
+#[cfg(arm64_desktop)]
+static SRET_CALLS: OnceLock<(RoleColorFn, ShadeFn)> = OnceLock::new();
+
+#[cfg(arm64_desktop)]
+fn hook(
+   image: &Image<'static>,
+   found: &MentionStyle,
+   hover: &MentionHover,
+) -> Option<(StyleAtFn, ApplyHoverFn)> {
+   let apply_hover = image
+      .read(hover.site, 4)
+      .and_then(|bytes| bytes.try_into().ok())
+      .map(|word| phoenix_hook::arm64::decode(u32::from_le_bytes(word), hover.site));
+   let Some(phoenix_hook::arm64::Insn::Bl {
+      target: apply_hover,
+   }) = apply_hover
+   else {
+      log::warn!(
+         "mention colors: the hover call @ {:#x} is not a bl",
+         hover.site
+      );
+      return None;
+   };
+   let (Some(role_color), Some(shade)) = (
+      phoenix_hook::image::sret_caller(hover.role_color),
+      phoenix_hook::image::sret_caller(hover.shade),
+   ) else {
+      log::warn!("mention colors: no memory for the color thunks");
+      return None;
+   };
+   // SAFETY: thunks onto the functions the locator matched, taking the slot
+   // first as these types do.
+   let calls = unsafe {
+      (
+         std::mem::transmute::<usize, RoleColorFn>(role_color),
+         std::mem::transmute::<usize, ShadeFn>(shade),
+      )
+   };
+   let _ = SRET_CALLS.set(calls);
+   STYLE_AT_RETURN.store(found.site + 4, Ordering::Release);
+   HOVER_RETURN.store(hover.site + 4, Ordering::Release);
+   // The hover first: alone it changes nothing, since it only shades runs the
+   // style copy's detour recolored.
+   // SAFETY: runs before Discord's threads; the detour takes the hover call's
+   // slot and two arguments, then the return address.
+   let apply_hover = match unsafe {
+      image.hook_sret_entry(
+         apply_hover,
+         apply_hover_detour as *const () as usize,
+         Some(3),
+      )
+   } {
+      Ok(original) => original,
+      Err(err) => {
+         log::warn!("mention colors: hover: {err}");
+         return None;
+      },
+   };
+   // SAFETY: as above, for the style copy.
+   let style_at = match unsafe {
+      image.hook_sret_entry(
+         found.style_at,
+         style_at_detour as *const () as usize,
+         Some(3),
+      )
+   } {
+      Ok(original) => original,
+      Err(err) => {
+         log::warn!("mention colors: style copy: {err}");
+         return None;
+      },
+   };
+   // SAFETY: the hooks' originals behind thunks taking the slot first.
+   Some(unsafe {
+      (
+         std::mem::transmute::<usize, StyleAtFn>(style_at),
+         std::mem::transmute::<usize, ApplyHoverFn>(apply_hover),
+      )
+   })
+}
+
 unsafe extern "C" fn apply_hover_detour(
    element: *mut u8,
    built: *mut u8,
    hover: *mut u8,
+   ret: usize,
 ) -> *mut u8 {
    let (orig, found) = APPLY_HOVER.wait();
-   if !hover.is_null() {
+   #[cfg(arm64_desktop)]
+   let ours = ret == HOVER_RETURN.load(Ordering::Acquire);
+   #[cfg(not(arm64_desktop))]
+   let ours = {
+      let _ = ret;
+      true
+   };
+   if ours && !hover.is_null() {
       // SAFETY: `hover` is the run's hover in the layout's frame, which holds
       // the run's style and `cx` at the offsets the locator read.
       unsafe { shade_hover(found, hover) };
@@ -132,7 +244,8 @@ unsafe fn shade_hover(found: &MentionHover, hover: *mut u8) {
    if recolored == 0 || run.addr() != recolored {
       return;
    }
-   // SAFETY: the hover's tag, the run's style and `cx` are in the frame.
+   // SAFETY: the hover's tag, the run's style and `cx`'s pointer are in the
+   // frame.
    let (tag, rgb, cx) = unsafe {
       (
          hover.cast::<u32>().read_unaligned(),
@@ -146,11 +259,10 @@ unsafe fn shade_hover(found: &MentionHover, hover: *mut u8) {
    if tag != found.tag_blue || rgb == 0 || cx.is_null() {
       return;
    }
-   // SAFETY: the locator matched both functions' signatures at Discord's own
-   // calls; `color` holds an `Option<Hsla>` (a `u32` tag, then the color).
-   let role_color = unsafe { std::mem::transmute::<usize, RoleColorFn>(found.role_color) };
-   // SAFETY: as above.
-   let shade = unsafe { std::mem::transmute::<usize, ShadeFn>(found.shade) };
+   let cx = cx.wrapping_add(found.cx_offset);
+   let Some((role_color, shade)) = color_calls(found) else {
+      return;
+   };
    let mut color = [0u8; 20];
    // SAFETY: `color` has room for the option, `cx` is the layout's own.
    unsafe { role_color(color.as_mut_ptr(), cx, 1, rgb) };
@@ -168,9 +280,38 @@ unsafe fn shade_hover(found: &MentionHover, hover: *mut u8) {
    }
 }
 
-unsafe extern "C" fn style_at_detour(out: *mut u8, tree: *const u8, offset: usize) -> *mut u8 {
+/// `role_color` and `shade` as the hover calls them, the slot first.
+#[cfg(x86_desktop)]
+fn color_calls(found: &MentionHover) -> Option<(RoleColorFn, ShadeFn)> {
+   // SAFETY: the locator matched both functions' signatures at Discord's own
+   // calls; `color` holds an `Option<Hsla>` (a `u32` tag, then the color).
+   Some(unsafe {
+      (
+         std::mem::transmute::<usize, RoleColorFn>(found.role_color),
+         std::mem::transmute::<usize, ShadeFn>(found.shade),
+      )
+   })
+}
+
+#[cfg(arm64_desktop)]
+fn color_calls(_: &MentionHover) -> Option<(RoleColorFn, ShadeFn)> {
+   SRET_CALLS.get().copied()
+}
+
+unsafe extern "C" fn style_at_detour(
+   out: *mut u8,
+   tree: *const u8,
+   offset: usize,
+   at: usize,
+) -> *mut u8 {
    // SAFETY: forwards to Discord's style copy with its own arguments.
    let ret = unsafe { STYLE_AT.wait()(out, tree, offset) };
+   #[cfg(arm64_desktop)]
+   if at != STYLE_AT_RETURN.load(Ordering::Acquire) {
+      return ret;
+   }
+   #[cfg(not(arm64_desktop))]
+   let _ = at;
    // SAFETY: `out` now holds the copied style and `tree` is the body tree
    // Discord passed, both laid out as the locator found.
    let recolored = FOUND
