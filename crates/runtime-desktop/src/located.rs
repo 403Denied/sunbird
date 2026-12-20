@@ -510,6 +510,11 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static HEADER: Locator<locate::header::MessageHeader> =
    Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+#[cfg(x86_desktop)]
+pub static TIMEOUT_ICON: Locator<locate::header::TimeoutIcon> =
+   Locator::new("header::timeout_icon", |ix| {
+      locate::header::timeout_icon(ix)
+   });
 /// Read before the arm64 header hooks rewrite `child_node` and the producer.
 #[cfg(x86_desktop)]
 pub static MESSAGE_TOOLBAR: Locator<locate::message_toolbar::MessageToolbar> =
@@ -675,6 +680,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &HEADER_TEXT,
       #[cfg(x86_desktop)]
       &NAME_STYLE,
+      #[cfg(x86_desktop)]
+      &TIMEOUT_ICON,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
       &FOLDER_OPEN,

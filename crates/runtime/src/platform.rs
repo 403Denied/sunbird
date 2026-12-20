@@ -404,6 +404,9 @@ pub enum Decoration {
    /// pointer is over it. Phones draw it after the timestamp, or beside the
    /// text of a message that shows none.
    MessageMark,
+   /// The tooltip of the icon on a timed out author, whose text a drawing
+   /// replaces, by message id.
+   TimeoutTooltip,
    /// A message's body text, which a decorator's tint mixes into, by message
    /// id.
    MessageText,

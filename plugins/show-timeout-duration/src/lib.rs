@@ -16,17 +16,23 @@ use sunbird::plugin::{
    host::{
       defer,
       now,
+      running_on,
+      sleep,
    },
+   json::Value,
    stores::{
       Cell,
+      find_message,
       sql,
    },
+   types::Platform,
    ui::{
       Decorator,
       Glyph,
       GlyphArt,
       Piece,
       Rendered,
+      current_place,
       decorate,
    },
 };
@@ -40,9 +46,30 @@ const CLOCK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 2
 const CLOCK_PNG: &str =
    "res://design_components_icon_native_redesign_generated_images_clockwarningicon";
 
+#[derive(Clone, Copy, sunbird_sdk::Choice)]
+enum Style {
+   #[choice(value = "tooltip", label = "In the timeout icon's tooltip")]
+   Tooltip,
+   #[choice(value = "inline", label = "Next to the name")]
+   Inline,
+}
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "displayStyle",
+      title = "Show the time left",
+      description = "Phones always show it next to the name",
+      default = Style::Tooltip
+   )]
+   style: Style,
+}
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
+   Tooltip,
    Header,
+   Tick,
    MessageCreate,
    MessageUpdate,
    MemberUpdate,
@@ -50,7 +77,33 @@ enum Hook {
 
 #[derive(sunbird_sdk::FromJson)]
 struct User {
-   id: Option<u64>,
+   id:       Option<u64>,
+   username: Option<String>,
+}
+
+/// What a member object says of their timeout.
+enum Timeout {
+   /// Nothing, as in an update of another field.
+   Unsaid,
+   Over,
+   /// In Unix ms.
+   Until(u64),
+}
+
+impl FromJson for Timeout {
+   fn from_json(value: Value) -> Option<Self> {
+      Some(
+         value
+            .text()
+            .as_deref()
+            .and_then(unix_ms)
+            .map_or(Self::Over, Self::Until),
+      )
+   }
+
+   fn from_field(field: Option<Value>) -> Option<Self> {
+      field.map_or(Some(Self::Unsaid), Self::from_json)
+   }
 }
 
 #[derive(sunbird_sdk::FromJson)]
@@ -58,20 +111,23 @@ struct Member {
    user:                         Option<User>,
    user_id:                      Option<u64>,
    guild_id:                     Option<u64>,
-   communication_disabled_until: Option<String>,
+   communication_disabled_until: Timeout,
 }
 
 #[derive(sunbird_sdk::FromJson)]
 struct Message {
-   author:   Option<User>,
-   guild_id: Option<u64>,
-   member:   Option<Member>,
+   author:     Option<User>,
+   channel_id: Option<u64>,
+   guild_id:   Option<u64>,
+   member:     Option<Member>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Author {
-   user:  u64,
-   guild: Option<u64>,
+   user:    u64,
+   name:    Option<String>,
+   channel: Option<u64>,
+   guild:   Option<u64>,
 }
 
 #[derive(Default)]
@@ -81,11 +137,18 @@ struct State {
    ends:    HashMap<(u64, u64), u64>,
    /// Messages whose cache rows were read already.
    read:    HashSet<u64>,
+   /// Messages showing a time left, which count down every second.
+   counted: HashSet<u64>,
+   /// Whether [`count_down`] runs.
+   ticking: bool,
+   /// The `(guild, user)` whose timeout the gateway told of, which the cache
+   /// can be behind on.
+   told:    HashSet<(u64, u64)>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
-   static HEADER: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static SUBSCRIPTIONS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -103,35 +166,62 @@ fn unix_ms(stamp: &str) -> Option<u64> {
    Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000)
 }
 
-fn remember_member(state: &mut State, member: &Member, guild: Option<u64>, user: Option<u64>) {
+fn remember_member(
+   state: &mut State,
+   member: &Member,
+   guild: Option<u64>,
+   user: Option<u64>,
+   from_gateway: bool,
+) {
+   let end = match member.communication_disabled_until {
+      Timeout::Unsaid => return,
+      Timeout::Over => None,
+      Timeout::Until(end) => Some(end),
+   };
    let Some(user) = user
       .or(member.user_id)
       .or_else(|| member.user.as_ref().and_then(|user| user.id))
    else {
       return;
    };
-   let key = (guild.or(member.guild_id).unwrap_or(0), user);
-   match member
-      .communication_disabled_until
-      .as_deref()
-      .and_then(unix_ms)
-   {
+   let Some(guild) = guild.or(member.guild_id) else {
+      return;
+   };
+   let key = (guild, user);
+   if from_gateway {
+      state.told.insert(key);
+   } else if state.told.contains(&key) {
+      return;
+   }
+   match end {
       Some(end) if end > now() => state.ends.insert(key, end),
       _ => state.ends.remove(&key),
    };
 }
 
-fn remember_message(id: u64, message: &Message) {
-   let Some(user) = message.author.as_ref().and_then(|author| author.id) else {
+fn remember_message(id: u64, message: &Message, from_gateway: bool) {
+   let Some(author) = &message.author else {
+      return;
+   };
+   let Some(user) = author.id else {
       return;
    };
    STATE.with_borrow_mut(|state| {
+      let prev = state.authors.get(&id);
+      let channel = message.channel_id.or_else(|| prev.and_then(|a| a.channel));
+      let guild = message.guild_id.or_else(|| prev.and_then(|a| a.guild));
+      let name = author
+         .username
+         .clone()
+         .or_else(|| prev.and_then(|a| a.name.clone()));
       state.authors.insert(id, Author {
          user,
-         guild: message.guild_id,
+         name,
+         channel,
+         guild,
       });
       if let Some(member) = &message.member {
-         remember_member(state, member, message.guild_id, Some(user));
+         remember_member(state, member, guild, Some(user), from_gateway);
       }
    });
 }
@@ -144,10 +234,7 @@ fn left(ms: u64) -> String {
       (total % 3600 / 60, 'm'),
       (total % 60, 's'),
    ];
-   let Some(first) = parts.iter().position(|(value, _)| *value > 0) else {
-      return "0s".to_owned();
-   };
-   parts[first..parts.len().min(first + 2)]
+   parts
       .iter()
       .filter(|(value, _)| *value > 0)
       .map(|(value, unit)| format!("{value}{unit}"))
@@ -164,50 +251,132 @@ async fn first_text(query: &str, key: String) -> Option<String> {
    }
 }
 
-/// Reads message `id` and its author's member row from the client's cache.
-/// Member keys are `guild:user`, both zero-padded to 20 digits.
-async fn read_cache(id: u64) {
-   if !STATE.with_borrow(|state| state.authors.contains_key(&id)) {
-      let query = "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1";
-      if let Some(text) = first_text(query, format!("%:{id:020}")).await
-         && let Some(message) = Message::parse(&text)
-      {
-         remember_message(id, &message);
+/// The server `channel` is in, which messages loaded from a channel's history
+/// do not name. The client can draw one before it caches the channel, so one
+/// that is missing is asked for a few times.
+async fn guild_of(channel: u64) -> Option<u64> {
+   let query = "SELECT COALESCE(json_extract(CAST(v AS TEXT), '$.guild_id'), '') FROM channels \
+                WHERE substr(k, -20) = ? LIMIT 1";
+   for _ in 0..5 {
+      if let Some(guild) = first_text(query, format!("{channel:020}")).await {
+         return guild.parse().ok();
       }
+      sleep(1000).await;
    }
-   let Some(Author {
-      user,
-      guild: Some(guild),
-   }) = STATE.with_borrow(|state| state.authors.get(&id).copied())
-   else {
-      return;
+   None
+}
+
+/// Reads message `id` and its author's member row from the client's cache.
+/// Member keys are `guild:user`, both zero-padded to 20 digits. Whether the
+/// message is worth drawing again.
+async fn read_cache(id: u64) -> bool {
+   if !STATE.with_borrow(|state| state.authors.contains_key(&id))
+      && let Some(message) = find_message(id).await
+      && let Some(message) = Message::from_json(message.json())
+   {
+      remember_message(id, &message, false);
+   }
+   let Some(author) = STATE.with_borrow(|state| state.authors.get(&id).cloned()) else {
+      return false;
    };
+   let guild = match (author.guild, author.channel) {
+      (None, Some(channel)) => guild_of(channel).await,
+      (guild, _) => guild,
+   };
+   let (Some(guild), user) = (guild, author.user) else {
+      return false;
+   };
+   STATE.with_borrow_mut(|state| {
+      if let Some(author) = state.authors.get_mut(&id) {
+         author.guild = Some(guild);
+      }
+   });
    if STATE.with_borrow(|state| state.ends.contains_key(&(guild, user))) {
-      return;
+      return true;
    }
    let query = "SELECT CAST(v AS TEXT) FROM members WHERE k = ? LIMIT 1";
    if let Some(text) = first_text(query, format!("{guild:020}:{user:020}")).await
       && let Some(member) = Member::parse(&text)
    {
-      STATE.with_borrow_mut(|state| remember_member(state, &member, Some(guild), Some(user)));
+      STATE.with_borrow_mut(|state| {
+         remember_member(state, &member, Some(guild), Some(user), false);
+      });
    }
+   true
 }
 
 fn redraw(id: Option<u64>) {
-   HEADER.with_borrow(|header| {
-      if let Some(header) = header {
-         header.invalidate(id);
+   DECORATOR.with_borrow(|decorator| {
+      if let Some(decorator) = decorator {
+         decorator.invalidate(id);
       }
    });
+}
+
+/// Draws in the icon's tooltip, or next to the name when asked to and where
+/// the client's icon can't be reached, as on phones.
+fn place(style: Style) -> Result<(), String> {
+   let draw = |hook: Hook, place: Decoration| decorate(hook.into(), place.name(), 0);
+   let decorator = match style {
+      Style::Tooltip => {
+         draw(Hook::Tooltip, Decoration::TimeoutTooltip)
+            .or_else(|_| draw(Hook::Header, Decoration::MessageHeader))
+      },
+      Style::Inline => draw(Hook::Header, Decoration::MessageHeader),
+   };
+   DECORATOR.set(Some(decorator.map_err(|err| err.name().to_owned())?));
+   Ok(())
+}
+
+/// Redraws the time left in the open channel every second while any is shown,
+/// and once anywhere when it runs out.
+async fn count_down() {
+   loop {
+      sleep(1000).await;
+      let channel = current_place().channel;
+      let (due, ticking) = STATE.with_borrow_mut(|state| {
+         let State {
+            authors,
+            ends,
+            counted,
+            ..
+         } = state;
+         let at = now();
+         let mut due = Vec::new();
+         counted.retain(|id| {
+            let Some(author) = authors.get(id) else {
+               return false;
+            };
+            let end = author
+               .guild
+               .and_then(|guild| ends.get(&(guild, author.user)));
+            let running = end.is_some_and(|end| *end > at);
+            if author.channel == channel || !running {
+               due.push(*id);
+            }
+            running
+         });
+         state.ticking = !counted.is_empty();
+         (due, state.ticking)
+      });
+      for id in due {
+         redraw(Some(id));
+      }
+      if !ticking {
+         return;
+      }
+   }
 }
 
 struct ShowTimeoutDuration;
 
 #[sunbird_sdk::plugin(
+   settings: Options,
    tags: Hook,
    grants: [gateway],
-   description: "Shows remaining timeout duration beside usernames",
-   version: "0.2.0",
+   description: "Shows how much longer a timeout lasts when hovering its icon",
+   version: "0.3.0",
+   min_sunbird: "2026.12.24.1500",
    author: "hakuxyz, port of Valenced \"Show Timeout Duration\" by Palm",
 )]
 impl Plugin for ShowTimeoutDuration {
@@ -223,10 +392,11 @@ impl Plugin for ShowTimeoutDuration {
          subscribe(Hook::MemberUpdate.into(), "GUILD_MEMBER_UPDATE", all)?,
       ];
       SUBSCRIPTIONS.set(subscriptions);
-      let header = decorate(Hook::Header.into(), Decoration::MessageHeader.name(), 0)
-         .map_err(|err| err.name().to_owned())?;
-      HEADER.set(Some(header));
-      Ok(())
+      place(Options::load().style)
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      let _ = place(options.style);
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
@@ -236,50 +406,79 @@ impl Plugin for ShowTimeoutDuration {
             let (Some(id), Some(message)) = (payload.id(), Message::from_json(json)) else {
                return;
             };
-            remember_message(id, &message);
+            remember_message(id, &message, true);
          },
          Hook::MemberUpdate => {
             let Some(member) = Member::from_json(json) else {
                return;
             };
-            STATE.with_borrow_mut(|state| remember_member(state, &member, None, None));
+            STATE.with_borrow_mut(|state| remember_member(state, &member, None, None, true));
             redraw(None);
          },
-         Hook::Header => {},
+         Hook::Tooltip | Hook::Header | Hook::Tick => {},
       }
    }
 
-   fn render(_tag: Hook, id: u64) -> Option<Rendered> {
+   fn render(tag: Hook, id: u64) -> Option<Rendered> {
       let at = now();
-      let end = STATE.with_borrow_mut(|state| {
-         let author = state.authors.get(&id).copied();
+      let (end, name) = STATE.with_borrow_mut(|state| {
+         let author = state.authors.get(&id);
          let end = author.and_then(|author| state.ends.get(&(author.guild?, author.user)).copied());
          if end.is_none() && state.read.insert(id) {
-            defer(Hook::Header.into(), id);
+            defer(tag.into(), id);
          }
-         end
+         let end = end.filter(|end| *end > at)?;
+         let name = author.and_then(|author| author.name.clone());
+         if !std::mem::replace(&mut state.ticking, true) {
+            defer(Hook::Tick.into(), 0);
+         }
+         state.counted.insert(id);
+         Some((end, name))
       })?;
-      if end <= at {
-         return None;
-      }
-      Some(Rendered {
-         pieces: vec![Piece {
-            text:  left(end - at),
-            color: Some(RED),
-            icons: vec![Glyph {
-               art:   GlyphArt::Svg(CLOCK.to_owned()),
+      let left = left(end - at);
+      let piece = match tag {
+         Hook::Tooltip => {
+            let name = name.as_deref().unwrap_or("This user");
+            Piece {
+               text:  format!("{name} has {left} remaining in timeout."),
+               color: None,
+               icons: Vec::new(),
+            }
+         },
+         _ => {
+            Piece {
+               text:  left,
                color: Some(RED),
-               uri:   Some(CLOCK_PNG.to_owned()),
-            }],
-         }],
+               // Desktop draws its own icon before the name.
+               icons: if matches!(running_on(), Platform::Android | Platform::Ios) {
+                  vec![Glyph {
+                     art:   GlyphArt::Svg(CLOCK.to_owned()),
+                     color: Some(RED),
+                     uri:   Some(CLOCK_PNG.to_owned()),
+                  }]
+               } else {
+                  Vec::new()
+               },
+            }
+         },
+      };
+      Some(Rendered {
+         pieces: vec![piece],
          tint:   None,
       })
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
-      read_cache(id).await;
-      if STATE.with_borrow(|state| state.authors.contains_key(&id)) {
+   async fn deferred(tag: Hook, id: u64) {
+      if matches!(tag, Hook::Tick) {
+         count_down().await;
+         return;
+      }
+      if read_cache(id).await {
          redraw(Some(id));
+      } else {
+         STATE.with_borrow_mut(|state| {
+            state.read.remove(&id);
+         });
       }
    }
 }

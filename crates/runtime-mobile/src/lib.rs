@@ -52,6 +52,7 @@ use phoenix_runtime::update::{
 use phoenix_runtime::{
    ButtonSpec,
    ChoiceSpec,
+   Decoration,
    Error,
    Here,
    Holding,
@@ -583,6 +584,13 @@ impl Platform for Mobile {
    fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
       side.on_mobile(row)?;
       patches::wasm::action_to_top(id)
+   }
+
+   fn supports_decoration(&self, decoration: Decoration) -> Result<(), UiRefusal> {
+      if decoration == Decoration::TimeoutTooltip {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
+      Ok(())
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {

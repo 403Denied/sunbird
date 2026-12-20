@@ -368,6 +368,10 @@ names! {
       /// Phones draw it after the timestamp, and on a message that shows none beside its text.
       /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
       MessageMark = "message-mark",
+      /// The tooltip of the icon on a timed out author, on Desktop. The id is the message's, and
+      /// the pieces' text replaces Discord's. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      TimeoutTooltip = "timeout-tooltip",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
       /// tint mixes into the text's own color with its alpha as the share, and the author's name
       /// keeps its color. Up to two color-only pieces supply further gradient stops, each

@@ -29,6 +29,7 @@ use crate::{
       clears,
       regs_of,
       rows,
+      settings,
    },
    one,
    only,
@@ -145,6 +146,65 @@ pub fn message_header(ix: &Index<'_>) -> Found<MessageHeader> {
       sites,
       child_node,
       svg: node_svg(ix, child_node)?,
+   })
+}
+
+/// The icon headers draw on a timed out author, see [`timeout_icon`].
+#[cfg(desktop_locators)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TimeoutIcon {
+   /// `icon(message id, app) -> element`.
+   pub build: usize,
+   /// Its call of translate for the tooltip's text.
+   pub text:  usize,
+}
+
+/// Locates [`TimeoutIcon`]: the function loading both the icon's element id
+/// template and the tooltip's key, which its next call translates.
+#[cfg(desktop_locators)]
+pub fn timeout_icon(ix: &Index<'_>) -> Found<TimeoutIcon> {
+   const ID: &[u8] = b"\x0dtimeout-icon-\xc0\x00";
+   const KEY: &[u8] = b"GUILD_COMMUNICATION_DISABLED_ICON_TOOLTIP_BODY";
+
+   let id = one("timeout icon template", &ix.text(ID))?;
+   let builders = ix.loaders(id..id + 1);
+   let build = only(
+      builders.iter().map(|func| func.start).collect(),
+      "timeout icon",
+   )?;
+   let build = ix.func(build)?;
+   let callers = build.callers().len();
+   if !(1..=MAX_HEADER_BUILDERS).contains(&callers) {
+      return Err(format!(
+         "the timeout icon has {callers} callers, not 1 to {MAX_HEADER_BUILDERS}"
+      ));
+   }
+   let key = ix
+      .text(KEY)
+      .into_iter()
+      .flat_map(|key| ix.loads_of(key..key + 1))
+      .map(|(site, _)| site)
+      .filter(|&site| {
+         ix.function(site)
+            .is_some_and(|func| func.start == build.start)
+      })
+      .collect::<Vec<_>>();
+   let key = only(key, "timeout tooltip key")?;
+   let (text, translate) = build
+      .steps()
+      .iter()
+      .filter(|step| step.at > key)
+      .find_map(|step| {
+         match step.op {
+            Op::Call(target) => Some((step.at, target)),
+            _ => None,
+         }
+      })
+      .ok_or("the timeout tooltip's key goes to no call")?;
+   settings::TRANSLATE.check(ix, "translate", translate)?;
+   Ok(TimeoutIcon {
+      build: build.start,
+      text,
    })
 }
 

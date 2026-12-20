@@ -33,6 +33,7 @@ use phoenix_sigs::locate::{
    header,
 };
 
+#[cfg(x86_desktop)] use crate::gpui::SharedString;
 use crate::{
    accessories::{
       self,
@@ -407,6 +408,100 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
       }
    }
    install_name_tint(image, &tinted);
+}
+
+/// [`header::TimeoutIcon::build`], with the rest of its registers.
+type TimeoutIconFn = unsafe extern "C" fn(u64, usize, usize, usize) -> usize;
+/// `translate(out, key, key_len, hash, default) -> out`.
+#[cfg(x86_desktop)]
+type TranslateFn = unsafe extern "C" fn(
+   *mut SharedString,
+   *const u8,
+   usize,
+   u64,
+   *const c_void,
+) -> *mut SharedString;
+
+/// The timeout icon's own builder, and the translate its tooltip calls.
+static TIMEOUT_ICON: OnceLock<TimeoutIconFn> = OnceLock::new();
+/// What the tooltip's hook took the call from, which stays in when the icon's
+/// fails.
+#[cfg(x86_desktop)]
+static TIMEOUT_TEXT: OnceLock<TranslateFn> = OnceLock::new();
+
+#[cfg(x86_desktop)]
+std::thread_local! {
+   /// The message whose timeout icon this thread is building.
+   static TIMED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the timeout icon's tooltip can be changed on this build. Without
+/// GPUI's allocator every second of a countdown would stay in memory.
+pub fn has_timeout_icon() -> bool {
+   TIMEOUT_ICON.get().is_some() && crate::gpui::located()
+}
+
+/// Hooks the icon on timed out authors, whose tooltip plugins can word.
+#[cfg(x86_desktop)]
+pub fn install_timeout_icon(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let icon = match crate::located::TIMEOUT_ICON.get(ix) {
+      Ok(icon) => icon,
+      Err(err) => {
+         log::warn!("desktop headers: {err}, the timeout icon keeps its tooltip");
+         return;
+      },
+   };
+   // SAFETY: runs from `prepare` before Discord threads execute; each detour
+   // has its target's ABI and forwards every argument.
+   unsafe {
+      let Some(translate) = crate::hook_call::<TranslateFn>(
+         image,
+         icon.text,
+         timeout_text_detour as *const () as usize,
+         "desktop headers: timeout tooltip hook failed",
+      ) else {
+         return;
+      };
+      let _ = TIMEOUT_TEXT.set(translate);
+      let Some(build) = crate::hook::<TimeoutIconFn>(
+         image,
+         icon.build,
+         timeout_icon_detour as *const () as usize,
+         "desktop headers: timeout icon hook failed",
+      ) else {
+         return;
+      };
+      let _ = TIMEOUT_ICON.set(build);
+   }
+}
+
+#[cfg(x86_desktop)]
+unsafe extern "C" fn timeout_icon_detour(message: u64, a1: usize, a2: usize, a3: usize) -> usize {
+   let build = TIMEOUT_ICON.wait();
+   let held = TIMED_OUT.replace(message);
+   // SAFETY: forwards the builder's own arguments.
+   let icon = unsafe { build(message, a1, a2, a3) };
+   TIMED_OUT.set(held);
+   icon
+}
+
+/// Answers the tooltip's text with a plugin's, when one has it.
+#[cfg(x86_desktop)]
+unsafe extern "C" fn timeout_text_detour(
+   out: *mut SharedString,
+   key: *const u8,
+   key_len: usize,
+   hash: u64,
+   default: *const c_void,
+) -> *mut SharedString {
+   let text = std::panic::catch_unwind(|| accessories::timeout_text(TIMED_OUT.get()));
+   if let Ok(Some(text)) = text {
+      // SAFETY: `out` is the caller's slot for the text, which drops it.
+      unsafe { out.write(SharedString::from_str(&text)) };
+      return out;
+   }
+   // SAFETY: forwards translate's own arguments.
+   unsafe { (TIMEOUT_TEXT.wait())(out, key, key_len, hash, default) }
 }
 
 /// The symbols, the call adding the name in each header builder, what the

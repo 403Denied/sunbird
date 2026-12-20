@@ -802,7 +802,7 @@ const ROW: Abi = Abi::sret(&[
 
 /// `translate(out, key, key_len, hash, default) -> out`, as the runtime's
 /// `TranslateFn` calls it.
-const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
+pub(super) const TRANSLATE: Abi = Abi::sret(&[Arg::Ptr, Arg::Scalar, Arg::Scalar, Arg::Ptr]);
 
 /// The page-name function, the translate call each page's case shares (right
 /// after the key's hash is loaded), and the header that names the active

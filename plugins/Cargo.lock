@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "show-timeout-duration"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sunbird-sdk",
 ]

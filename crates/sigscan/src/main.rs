@@ -654,6 +654,10 @@ fn check(
                   })
                   .map(|found| modal_line(&found))
             });
+            checks.report("timeout icon", || {
+               locate::header::timeout_icon(ix)
+                  .map(|icon| format!("{}, its text {}", at(icon.build), at(icon.text)))
+            });
             checks.report("header name style", || {
                header
                   .as_ref()

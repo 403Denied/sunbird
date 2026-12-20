@@ -119,6 +119,7 @@ impl Place {
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
          | Decoration::MessageMark
+         | Decoration::TimeoutTooltip
          | Decoration::MessageText
          | Decoration::ServerTooltip
          | Decoration::MessageEdits

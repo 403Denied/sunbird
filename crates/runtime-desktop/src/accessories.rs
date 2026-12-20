@@ -128,6 +128,8 @@ pub struct RenderedAccessory {
    pub side:       Side,
    /// Whether it draws in the message's header, and as what.
    pub header:     Header,
+   /// The text of the timeout icon's tooltip.
+   pub timeout:    Option<String>,
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
@@ -169,6 +171,7 @@ impl RenderedAccessory {
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
          side,
          header: Header::No,
+         timeout: None,
          markup: None,
          edits: Vec::new(),
          row: None,
@@ -194,6 +197,13 @@ impl RenderedAccessory {
                      .filter_map(|p| p.color);
                   BodyColor::Mix(tint, [stops.next(), stops.next()])
                }),
+               ..Self::default()
+            }
+         },
+         Decoration::TimeoutTooltip => {
+            Self {
+               priority: rendered.priority,
+               timeout: Some(rendered.text()),
                ..Self::default()
             }
          },
@@ -340,9 +350,10 @@ pub fn active() -> bool {
 }
 
 /// The places wasm decorators draw on a message.
-const MESSAGE_PLACES: [Decoration; 9] = [
+const MESSAGE_PLACES: [Decoration; 10] = [
    Decoration::MessageContent,
    Decoration::MessageHeader,
+   Decoration::TimeoutTooltip,
    Decoration::MessageContentMarkup,
    Decoration::MessageText,
    Decoration::MessageMark,
@@ -638,6 +649,18 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
 /// `render_row_detour`, which triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
    CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
+}
+
+/// What the timeout icon on `message_id` says, when a plugin answers for it.
+#[cfg(x86_desktop)]
+pub fn timeout_text(message_id: u64) -> Option<String> {
+   let cache = CACHE.read().ok()?;
+   cache
+      .get(message_id)?
+      .shown()
+      .iter()
+      .rev()
+      .find_map(|item| item.timeout.clone())
 }
 
 /// The earlier versions plugins keep of `message_id`, oldest first, for the

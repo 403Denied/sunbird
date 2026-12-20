@@ -59,7 +59,7 @@ const SLOTS: [Slot; 5] = [
    Slot::GifPicker,
 ];
 
-const DECORATIONS: [Decoration; 10] = [
+const DECORATIONS: [Decoration; 11] = [
    Decoration::MessageContent,
    Decoration::MessageContentMarkup,
    Decoration::MessageHeader,
@@ -70,6 +70,7 @@ const DECORATIONS: [Decoration; 10] = [
    Decoration::ChannelEnd,
    Decoration::ServerTooltip,
    Decoration::ComposerCount,
+   Decoration::TimeoutTooltip,
 ];
 
 /// Tags below this are an index into [`DECORATIONS`], and from it on into
