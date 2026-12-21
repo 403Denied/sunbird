@@ -204,6 +204,24 @@ pub fn front_account(files: &Path) -> Option<String> {
    })
 }
 
+/// The accounts Desktop lists in `accounts.json` under `files`, which keeps
+/// accounts long signed out too, so callers keep only the ones a client runs.
+#[must_use]
+pub fn listed_accounts(files: &Path) -> Vec<u64> {
+   #[derive(serde::Deserialize)]
+   struct Listed {
+      id: String,
+   }
+
+   fs::read(files.join("accounts.json"))
+      .ok()
+      .and_then(|json| serde_json::from_slice::<Vec<Listed>>(&json).ok())
+      .unwrap_or_default()
+      .into_iter()
+      .filter_map(|listed| listed.id.parse().ok())
+      .collect()
+}
+
 /// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
 fn front_in(
    files: &Path,
@@ -509,6 +527,23 @@ mod tests {
       fs::write(files.join("store").join("notes.txt"), b"").unwrap();
       fs::create_dir_all(files.join("store").join("2")).unwrap();
       assert_eq!(caches(&files).unwrap(), [account.join("cache.sqlite")]);
+      let _ = fs::remove_dir_all(&files);
+   }
+
+   #[test]
+   fn lists_the_accounts_discord_keeps() {
+      let files = std::env::temp_dir().join(format!("phoenix-listed-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&files);
+      assert!(listed_accounts(&files).is_empty(), "no file lists none");
+      fs::create_dir_all(&files).unwrap();
+      fs::write(
+         files.join("accounts.json"),
+         br#"[{"id":"11","username":"a"},{"id":"not an id"},{"id":"22"}]"#,
+      )
+      .unwrap();
+      assert_eq!(listed_accounts(&files), [11, 22]);
+      fs::write(files.join("accounts.json"), b"{").unwrap();
+      assert!(listed_accounts(&files).is_empty(), "a broken file lists none");
       let _ = fs::remove_dir_all(&files);
    }
 

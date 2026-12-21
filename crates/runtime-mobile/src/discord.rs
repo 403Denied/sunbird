@@ -44,6 +44,10 @@ use std::{
    },
 };
 
+use base64::{
+   Engine as _,
+   engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use phoenix_runtime::{
    console::url_encoded,
    discord::{
@@ -528,6 +532,44 @@ fn redispatch(in_flight: InFlight, status: i32, frame: Vec<u8>, body: Vec<u8>) {
    bridge::dispatch_deferred(out);
 }
 
+/// The user a `credential` belongs to, read off the id a user's token starts
+/// with, which is no secret. `None` for anything else.
+fn user_of(credential: &str) -> Option<u64> {
+   let mut parts = credential.trim().splitn(3, '.');
+   let (id, _issued, _secret) = (parts.next()?, parts.next()?, parts.next()?);
+   let id = URL_SAFE_NO_PAD.decode(id.trim_end_matches('=')).ok()?;
+   std::str::from_utf8(&id).ok()?.parse().ok()
+}
+
+/// Sends `method path` as `user`, refusing if Phoenix's latest observed
+/// session is not `user`'s, as while the account is being switched.
+pub fn send_as(
+   user: u64,
+   method: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   if phoenix_runtime::account::current_user() != Some(user) {
+      return Err(DiscordError::NoSession);
+   }
+   let request = session_request(Account::Latest, path, headers)?;
+   // Read off the request itself, since the latest session can change between
+   // a look at it and the request built from it.
+   if credential_user(&request.1) != Some(user) {
+      return Err(DiscordError::NoSession);
+   }
+   deliver(method, path, request, body)
+}
+
+/// Whose credential `headers` carry.
+fn credential_user(headers: &[(String, String)]) -> Option<u64> {
+   headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .and_then(|(_, credential)| user_of(credential))
+}
+
 /// Sends `method path` with Phoenix's session headers, any of them replaced
 /// by `headers`, and waits for the answer. Runs on a worker thread.
 pub fn send(
@@ -536,7 +578,22 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = session_request(Account::Latest, path, headers)?;
+   deliver(
+      method,
+      path,
+      session_request(Account::Latest, path, headers)?,
+      body,
+   )
+}
+
+/// Sends the request [`session_request`] built for `method path` and waits
+/// for its reply.
+fn deliver(
+   method: &str,
+   path: &str,
+   (url, merged): (String, Vec<(String, String)>),
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
    let keys = Numbers::get().ok_or(DiscordError::NoHostNames)?;
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let pairs = merged
@@ -667,10 +724,35 @@ mod tests {
       thread,
    };
 
+   use base64::Engine as _;
+
    use super::{
       Place,
+      URL_SAFE_NO_PAD,
       Unpark,
+      credential_user,
+      user_of,
    };
+
+   #[test]
+   fn a_request_is_its_credentials_users() {
+      let id = URL_SAFE_NO_PAD.encode("80351110224678912");
+      let header = |name: &str| (name.to_owned(), format!("{id}.Zm9v.secret"));
+      assert_eq!(
+         credential_user(&[header("X-Other"), header("authorization")]),
+         Some(80_351_110_224_678_912),
+      );
+      assert_eq!(credential_user(&[header("X-Other")]), None);
+   }
+
+   #[test]
+   fn a_credential_names_its_user() {
+      let id = URL_SAFE_NO_PAD.encode("80351110224678912");
+      assert_eq!(user_of(&format!("{id}.Zm9v.secret")), Some(80_351_110_224_678_912));
+      for other in ["", "mfa.secret", "Bot a.b.c", &format!("{id}.only"), "bm90.an.id"] {
+         assert_eq!(user_of(other), None, "{other}");
+      }
+   }
 
    #[test]
    fn a_request_let_go_of_makes_room_before_it_is_sent() {

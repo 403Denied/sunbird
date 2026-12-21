@@ -136,15 +136,6 @@ const STATE: RangeInclusive<u64> = 0x10..=0x28;
 /// build keeps it at 0x90.
 const PANE_SPAN: usize = 0x1000;
 
-/// The credentials Discord's clients signed in as `user` hold right now, read
-/// from each client's own memory to be compared and dropped, never logged or
-/// kept.
-///
-/// A client keeps its credential as an `Arc<String>` directly followed by the
-/// user id it signs in as, so a slot counts only when that user id sits right
-/// after it. Nothing assumes where the pair sits, and a build that splits it
-/// pairs no credential, so plugin requests get no session rather than another
-/// account's.
 fn kept_clients() -> Vec<usize> {
    KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
@@ -154,12 +145,22 @@ fn live(arc: usize) -> bool {
    words(arc, 8).first().is_none_or(|&strong| strong > 1)
 }
 
+/// The credentials Discord's clients signed in as `user` hold right now, read
+/// from each client's own memory to be compared and dropped, never logged or
+/// kept.
+///
+/// A client keeps its credential as an `Arc<String>` directly followed by the
+/// user id it signs in as, so a slot counts only when that user id sits right
+/// after it. Nothing assumes where the pair sits, and a build that splits it
+/// pairs no credential, so plugin requests get no session rather than another
+/// account's.
 pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
    let Ok(user) = user.parse::<u64>() else {
       return Vec::new();
    };
    kept_clients()
       .into_iter()
+      .filter(|&arc| live(arc))
       .flat_map(|arc| credentials_in(arc, user))
       .collect()
 }
@@ -170,7 +171,7 @@ pub fn only(user: u64) -> bool {
    matches!(kept.as_slice(), [arc] if !credentials_in(*arc, user).is_empty())
 }
 
-/// Whether a kept client is signed in as `user`.
+/// Whether a live kept client is signed in as `user`.
 pub fn runs(user: u64) -> bool {
    kept_clients()
       .into_iter()

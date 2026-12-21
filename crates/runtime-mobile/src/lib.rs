@@ -141,6 +141,17 @@ impl Platform for Mobile {
       discord::send(method, path, headers, body)
    }
 
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      discord::send_as(user, method, path, headers, body)
+   }
+
    fn authorize(&self, request: &Authorization) -> Result<String, DiscordError> {
       discord::authorize(request)
    }

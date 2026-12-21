@@ -1361,6 +1361,29 @@ pub trait Platform: Sync {
       self.only_account(user)
    }
 
+   /// Every account a client runs signed in as, the one in front first.
+   /// Where the platform keeps one account, that one.
+   fn signed_in(&self) -> Vec<u64> {
+      crate::account::current_user().into_iter().collect()
+   }
+
+   /// [`Platform::discord`] as `user`, in front or not, on a platform that
+   /// keeps several accounts signed in. Elsewhere only the account in front.
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      if crate::account::current_user() == Some(user) {
+         self.discord(method, path, headers, body)
+      } else {
+         Err(DiscordError::NoSession)
+      }
+   }
+
    /// The OS and CPU plugins are matched against, as `std::env::consts`
    /// names them.
    fn host(&self) -> (&'static str, &'static str) {

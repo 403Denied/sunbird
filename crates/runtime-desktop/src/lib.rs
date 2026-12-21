@@ -1067,6 +1067,31 @@ impl Platform for Desktop {
       clients::runs(user)
    }
 
+   fn signed_in(&self) -> Vec<u64> {
+      let Some(state) = phoenix_runtime::state() else {
+         return Vec::new();
+      };
+      let front = phoenix_runtime::account::current_user().filter(|&user| clients::runs(user));
+      let mut users = front.into_iter().collect::<Vec<_>>();
+      for user in phoenix_runtime::store::listed_accounts(&state.files_dir()) {
+         if !users.contains(&user) && clients::runs(user) {
+            users.push(user);
+         }
+      }
+      users
+   }
+
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      discord::send_as(user, method, path, headers, body)
+   }
+
    fn mount_button(
       &self,
       _plugin: &str,

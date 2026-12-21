@@ -1688,6 +1688,10 @@ impl discord::Host for Guest {
          sound:  share.sound,
       })
    }
+
+   fn signed_in(&mut self) -> Vec<u64> {
+      crate::platform().map_or_default(crate::Platform::signed_in)
+   }
 }
 
 fn share_source(source: crate::ShareSource) -> discord::ShareSource {
@@ -1870,6 +1874,7 @@ pub(crate) fn owner<T>(accessor: &Accessor<T, HasSelf<Guest>>) -> Arc<Shared> {
 
 async fn api(
    plugin: &Arc<Shared>,
+   user: Option<u64>,
    method: &'static str,
    path: String,
    body: Option<String>,
@@ -1884,8 +1889,11 @@ async fn api(
          .then(|| ("Content-Type".to_owned(), "application/json".to_owned()))
          .into_iter()
          .collect();
-      platform
-         .discord(method, &path, headers, body.map_or_default(String::into_bytes))
+      let body = body.map_or_default(String::into_bytes);
+      match user {
+         Some(user) => platform.discord_as(user, method, &path, headers, body),
+         None => platform.discord(method, &path, headers, body),
+      }
          .map_err(|err| {
             match err {
                crate::discord::DiscordError::NoSession => discord::RequestError::NoSessionYet,
@@ -1923,7 +1931,15 @@ impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
-      api(&owner(accessor), "GET", path, None).await
+      api(&owner(accessor), None, "GET", path, None).await
+   }
+
+   async fn get_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      path: String,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), "GET", path, None).await
    }
 
    async fn favorite_gifs(
@@ -1983,18 +1999,31 @@ async fn voice_action<T: Send>(
    .ok_or("no thread")?
 }
 
+const fn write_method(method: discord_write::WriteMethod) -> &'static str {
+   match method {
+      discord_write::WriteMethod::Post => "POST",
+      discord_write::WriteMethod::Put => "PUT",
+      discord_write::WriteMethod::Patch => "PATCH",
+      discord_write::WriteMethod::Delete => "DELETE",
+   }
+}
+
 impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    async fn send(
       accessor: &Accessor<T, Self>,
       request: discord_write::Write,
    ) -> Result<discord::Response, discord::RequestError> {
-      let method = match request.method {
-         discord_write::WriteMethod::Post => "POST",
-         discord_write::WriteMethod::Put => "PUT",
-         discord_write::WriteMethod::Patch => "PATCH",
-         discord_write::WriteMethod::Delete => "DELETE",
-      };
-      api(&owner(accessor), method, request.path, request.body).await
+      let method = write_method(request.method);
+      api(&owner(accessor), None, method, request.path, request.body).await
+   }
+
+   async fn send_as(
+      accessor: &Accessor<T, Self>,
+      user: u64,
+      request: discord_write::Write,
+   ) -> Result<discord::Response, discord::RequestError> {
+      api(&owner(accessor), Some(user), write_method(request.method), request.path, request.body)
+         .await
    }
 
    #[expect(clippy::unused_async_trait_impl, reason = "the generated trait declares it async")]

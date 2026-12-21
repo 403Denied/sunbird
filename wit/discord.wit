@@ -60,6 +60,12 @@ interface discord {
    resource interceptor;
 
    get: async func(path: string) -> result<response, request-error>;
+   /// Every account a Discord client runs signed in as now, the one in front first. Desktop keeps
+   /// several connected; phones list the signed-in account alone.
+   signed-in: func() -> list<snowflake>;
+   /// `get` as `user`, one of `signed-in`, in front or not. Desktop only: elsewhere an account
+   /// not in front gets `no-session-yet`, as does one Discord has sent no request for yet.
+   get-as: async func(user: snowflake, path: string) -> result<response, request-error>;
 
    /// A GIF in the signed-in account's favorites.
    record favorite-gif {
@@ -135,6 +141,8 @@ interface discord-write {
    }
 
    send: async func(request: write) -> result<response, request-error>;
+   /// `send` as `user`, like `discord.get-as`.
+   send-as: async func(user: snowflake, request: write) -> result<response, request-error>;
    /// Always an error: Discord 2.0.101321 removed the client's named commands. Kept so plugins
    /// built with it still load.
    command: async func(name: string, args: string) -> result<string, string>;
