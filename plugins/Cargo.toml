@@ -80,6 +80,7 @@ members  = [
   "text-replace",
   "translate",
   "typing-indicator",
+  "unindent",
   "unsuppress-embeds",
   "valid-user",
   "view-icons",
