@@ -22,11 +22,13 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicU8,
-         AtomicU64,
          Ordering,
       },
    },
-   time::Instant,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -82,16 +84,37 @@ struct Scroll {
 }
 
 static SCROLL: Mutex<Option<Scroll>> = Mutex::new(None);
-/// When a frame of ours was last queued, in ms since [`EPOCH`], or 0 when it
-/// ran. A window that closes drops what it queued, so an old one counts as
-/// gone.
-static QUEUED: AtomicU64 = AtomicU64::new(0);
-const QUEUE_LAPSES_MS: u64 = 500;
-static EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
-fn now_ms() -> u64 {
-   u64::try_from(EPOCH.elapsed().as_millis()).map_or(u64::MAX, |ms| ms.max(1))
+/// Each window runs only its own callbacks. A canceled scroll can still have
+/// a frame pending when the user starts scrolling in another window.
+static QUEUED: Mutex<PendingFrames> = Mutex::new(PendingFrames(Vec::new()));
+
+struct PendingFrames(Vec<(usize, Instant)>);
+
+const QUEUE_LAPSE: Duration = Duration::from_millis(500);
+
+impl PendingFrames {
+   fn reserve(&mut self, window: usize, now: Instant) -> bool {
+      // A closed window drops its queue without running the callback.
+      self
+         .0
+         .retain(|&(_, at)| now.duration_since(at) < QUEUE_LAPSE);
+      if self.0.iter().any(|&(owner, _)| owner == window) {
+         return false;
+      }
+      self.0.push((window, now));
+      true
+   }
+
+   fn ran(&mut self, window: usize) {
+      self.0.retain(|&(owner, _)| owner != window);
+   }
 }
+
+fn queued() -> std::sync::MutexGuard<'static, PendingFrames> {
+   QUEUED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The button whose press ended a scroll, so its release goes nowhere either.
 /// `u8::MAX` for none.
 static SWALLOW_UP: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -277,12 +300,9 @@ fn queue(window: *mut c_void) {
    let Some(hooked) = HOOKED.get() else {
       return;
    };
-   let now = now_ms();
-   let queued = QUEUED.load(Ordering::Acquire);
-   if queued != 0 && now.saturating_sub(queued) < QUEUE_LAPSES_MS {
+   if !queued().reserve(window.addr(), Instant::now()) {
       return;
    }
-   QUEUED.store(now, Ordering::Release);
    // SAFETY: the UI thread's live window, outside a draw or a next-frame
    // run, so the queue's `RefCell` is free.
    unsafe { (hooked.schedule)(window, TICK.0, TICK.1) };
@@ -314,7 +334,7 @@ fn step(anchor: [f32; 2], pointer: [f32; 2], seconds: f32) -> [f32; 2] {
 ///
 /// GPUI's next-frame run on the UI thread, with its live window and app.
 unsafe fn frame(window: *mut c_void, app: *mut c_void) {
-   QUEUED.store(0, Ordering::Release);
+   queued().ran(window.addr());
    let Some(&dispatch) = DISPATCH.get() else {
       return;
    };
@@ -378,12 +398,30 @@ unsafe extern "C" fn call_once_detour(closure: *mut u8, window: *mut c_void, app
 
 #[cfg(test)]
 mod tests {
+   use std::time::{
+      Duration,
+      Instant,
+   };
+
    use super::{
       DEAD_ZONE,
       FASTEST,
+      PendingFrames,
       speed,
       step,
    };
+
+   #[test]
+   fn pending_frames_belong_to_their_window() {
+      let mut frames = PendingFrames(Vec::new());
+      let now = Instant::now();
+      assert!(frames.reserve(1, now));
+      assert!(frames.reserve(2, now));
+      frames.ran(1);
+      assert!(!frames.reserve(2, now));
+      assert!(frames.reserve(1, now));
+      assert!(frames.reserve(2, now + Duration::from_millis(500)));
+   }
 
    #[test]
    fn still_inside_the_dead_zone() {
