@@ -94,6 +94,7 @@ const fn feedback(pressed: Press) -> bool {
       Press::Toggle(_)
          | Press::Setting(..)
          | Press::Choose(..)
+         | Press::ToggleExpandComposer
          | Press::ToggleStaff
          | Press::ToggleRemoteShell
          | Press::ToggleChannel
@@ -263,6 +264,10 @@ fn press(pressed: Press) {
          if let Err(err) = crate::picker::open(phoenix_runtime::update::SITE) {
             log::error!("opening {}: {err}", phoenix_runtime::update::SITE);
          }
+      },
+      Press::ToggleExpandComposer => {
+         phoenix_runtime::set_expand_composer_enabled(!phoenix_runtime::expand_composer_enabled());
+         crate::patches::arrange_composer();
       },
       Press::ToggleStaff => {
          phoenix_runtime::set_staff_enabled(!phoenix_runtime::staff_enabled());

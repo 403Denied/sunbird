@@ -273,30 +273,37 @@ pub(super) const RETIRED: [(&str, &str); 2] = [
    (PLAIN_ICONS, "better-folders"),
 ];
 
+const fn default_true() -> bool {
+   true
+}
+
 /// Which plugins the user turned off or on against their default and how
 /// they set each plugin's settings, kept in `home/plugins.json`.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Choices<'a> {
    #[serde(default)]
-   disabled:     BTreeSet<String>,
+   disabled:        BTreeSet<String>,
    #[serde(default)]
-   enabled:      BTreeSet<String>,
+   enabled:         BTreeSet<String>,
    #[serde(default)]
-   settings:     Cow<'a, ChosenMap>,
+   settings:        Cow<'a, ChosenMap>,
    #[serde(default)]
-   staff:        bool,
+   staff:           bool,
    #[serde(default)]
-   remote_shell: bool,
+   remote_shell:    bool,
+   #[serde(default = "default_true")]
+   expand_composer: bool,
 }
 
 impl Default for Choices<'_> {
    fn default() -> Self {
       Self {
-         disabled:     BTreeSet::new(),
-         enabled:      BTreeSet::new(),
-         settings:     Cow::Owned(BTreeMap::new()),
-         staff:        false,
-         remote_shell: false,
+         disabled:        BTreeSet::new(),
+         enabled:         BTreeSet::new(),
+         settings:        Cow::Owned(BTreeMap::new()),
+         staff:           false,
+         remote_shell:    false,
+         expand_composer: true,
       }
    }
 }
@@ -902,6 +909,7 @@ impl Engine {
             settings,
             staff: crate::staff_enabled(),
             remote_shell,
+            expand_composer: crate::expand_composer_enabled(),
          })
       });
       let path = state().choices_path();
@@ -1304,6 +1312,7 @@ pub fn load_plugins(
    let dir = state.plugins_dir();
    let choices = Choices::read(&state.choices_path(), &dir)?;
    crate::STAFF.store(choices.staff, std::sync::atomic::Ordering::Release);
+   crate::EXPAND_COMPOSER.store(choices.expand_composer, std::sync::atomic::Ordering::Release);
    crate::set_remote_shell_flag(choices.remote_shell);
    if let Some(platform) = crate::platform() {
       platform.staff(&state.image);
@@ -1393,6 +1402,19 @@ mod tests {
             "(bytes) => [65537, -1].every((n) => { try { bytes(n); } catch { return true; } })"
          ));
       });
+   }
+
+   #[test]
+   fn expand_composer_defaults_on_and_round_trips() {
+      let legacy: Choices<'_> = serde_json::from_str("{}").unwrap();
+      assert!(legacy.expand_composer);
+      let off = Choices {
+         expand_composer: false,
+         ..Choices::default()
+      };
+      let saved = serde_json::to_vec(&off).unwrap();
+      let reloaded: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert!(!reloaded.expand_composer);
    }
 
    #[test]

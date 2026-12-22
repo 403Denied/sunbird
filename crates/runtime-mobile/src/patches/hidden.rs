@@ -97,11 +97,19 @@ impl Patches {
          })
    }
 
+   /// Reconciles the hidden nodes, then places the message box by the buttons
+   /// still shown beside it.
+   pub fn refresh_hidden(&mut self) -> Vec<Op> {
+      let mut out = self.reconcile_hidden();
+      out.extend(self.arrange_composer());
+      out
+   }
+
    /// Reconciles `hidden: true` (`View.GONE`) across all live wrappers matching
    /// `self.hidden`, restoring `hidden: false` whenever a node stops matching
    /// (e.g. `"Record Voice Message"` swapping to `"send"` inside the same
    /// slot).
-   pub fn reconcile_hidden(&mut self) -> Vec<Op> {
+   fn reconcile_hidden(&mut self) -> Vec<Op> {
       let gif_slots = self
          .slots
          .iter()

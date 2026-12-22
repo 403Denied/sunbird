@@ -161,6 +161,7 @@ enum Press {
    /// and its params: its switch, or option `option` of its select.
    ThemeParam(usize, usize, usize),
    PickTheme,
+   ToggleExpandComposer,
    ToggleStaff,
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.

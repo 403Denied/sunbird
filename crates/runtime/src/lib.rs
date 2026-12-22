@@ -241,6 +241,8 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 /// Phoenix's Staff Settings page reads `(user.flags | flag_override) & 1`, and
 /// the platforms set that bit while this is on.
 static STAFF: AtomicBool = AtomicBool::new(false);
+/// Whether the mobile message box moves above plugin buttons when text wraps.
+static EXPAND_COMPOSER: AtomicBool = AtomicBool::new(true);
 
 /// Keeps every plugin off for this start without saving that over the user's
 /// choices. Set by the platform before [`start`].
@@ -888,6 +890,21 @@ pub fn staff_enabled() -> bool {
 /// Turns the staff unlock on or off and remembers the choice across restarts.
 pub fn set_staff_enabled(enabled: bool) {
    STAFF.store(enabled, Ordering::Release);
+   if let Some(engine) = engine() {
+      engine.save_choices();
+   }
+}
+
+/// Whether the message box expands above plugin buttons when text wraps.
+#[must_use]
+pub fn expand_composer_enabled() -> bool {
+   EXPAND_COMPOSER.load(Ordering::Acquire)
+}
+
+/// Turns expanding the message box above plugin buttons on or off and
+/// remembers the choice across restarts.
+pub fn set_expand_composer_enabled(enabled: bool) {
+   EXPAND_COMPOSER.store(enabled, Ordering::Release);
    if let Some(engine) = engine() {
       engine.save_choices();
    }

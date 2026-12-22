@@ -14,6 +14,7 @@ mod aids;
 pub mod banners;
 pub mod colors;
 pub mod commands;
+mod composer;
 pub mod delete_confirm;
 pub mod double_tap;
 mod emoji;
@@ -38,6 +39,11 @@ mod tints;
 pub mod tweak;
 pub mod wasm;
 mod worker;
+
+/// Queues re-laying out the message box after its setting changes.
+pub fn arrange_composer() {
+   worker::queue(worker::Job::ArrangeComposer);
+}
 
 use std::{
    collections::{
@@ -497,6 +503,10 @@ struct Patches {
    hidden:         HashMap<String, usize>,
    /// `(handle, plugin, aid)` entries for `phoenix.ui.hide`.
    hidden_entries: Vec<(u64, String, String)>,
+   /// The width of the message box's bar, once laid out.
+   composer_width: Option<f32>,
+   /// The message box while it is above the buttons beside it.
+   raised:         Option<composer::Raised>,
    /// Node ids on which `phoenix.ui.hide` currently holds `hidden: true`
    /// (`View.GONE`). Reconciled on every batch so dynamic swaps (like
    /// `"Record Voice Message"` -> `"send"` inside the same wrapper) restore

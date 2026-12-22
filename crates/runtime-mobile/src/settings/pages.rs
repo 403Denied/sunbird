@@ -68,10 +68,18 @@ use crate::settings::{
    },
 };
 
-/// The Sunbird page: developer switches and what this build runs.
+/// The Sunbird page: general and developer switches and what this build runs.
 pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
    vec![
+      section("General", vec![switch_row(
+         None,
+         "Expand message box",
+         Some("Move the message box above plugin buttons when text no longer fits beside them"),
+         phoenix_runtime::expand_composer_enabled(),
+         Press::ToggleExpandComposer,
+         None,
+      )]),
       debug_section(),
       section("About", vec![
          value_row("Version", phoenix_runtime::update::VERSION),
