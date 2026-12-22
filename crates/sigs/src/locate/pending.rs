@@ -402,7 +402,9 @@ fn replay_ids(before: &[crate::index::Op], between: &[crate::index::Op]) -> bool
       return false;
    };
    if store != again
-      || chan == msg
+      || chan.abs_diff(*msg) < 8
+      || store == channel
+      || store == message
       || channel == message
       || ![store, channel, message]
          .iter()
@@ -421,6 +423,20 @@ fn replay_ids(before: &[crate::index::Op], between: &[crate::index::Op]) -> bool
       }]
    ) {
       return false;
+   }
+   // The three key stores and any drop flag follow the ID spills. An
+   // overlapping write would change what the first helper reads by reference.
+   for op in setup.iter().rev().take(3 + flags.len()) {
+      let Store { offset, size, .. } = op else {
+         return false;
+      };
+      let end = offset.saturating_add(isize::from(*size));
+      if [*chan, *msg]
+         .into_iter()
+         .any(|id| id < end && *offset < id.saturating_add(8))
+      {
+         return false;
+      }
    }
    setup
       .strip_suffix(flags)
@@ -611,52 +627,33 @@ mod tests {
          },
       };
 
-      let save = |reg, offset| {
+      let store = |value, base, offset, size| {
          Store {
-            value: Reg(reg),
-            base: 5,
+            value,
+            base,
             offset,
-            size: 8,
+            size,
          }
       };
+      let save = |reg, offset| store(Reg(reg), 5, offset, 8);
       let mut setup = [
          save(3, 128),
          Move { dst: 14, src: 8 },
          save(8, 160),
-         Store {
-            value:  Literal(1),
-            base:   5,
-            offset: 64,
-            size:   1,
-         },
+         store(Literal(1), 5, 64, 1),
          save(3, 72),
-         Store {
-            value:  Literal(11),
-            base:   5,
-            offset: 88,
-            size:   1,
-         },
+         store(Literal(11), 5, 88, 1),
          Addr {
             reg:    0,
             target: 200,
          },
-         Store {
-            value:  Reg(0),
-            base:   4,
-            offset: 40,
-            size:   8,
-         },
+         store(Reg(0), 4, 40, 8),
          Offset {
             reg:    0,
             base:   5,
             offset: 160,
          },
-         Store {
-            value:  Reg(0),
-            base:   4,
-            offset: 32,
-            size:   8,
-         },
+         store(Reg(0), 4, 32, 8),
          Offset {
             reg:    2,
             base:   5,
@@ -675,6 +672,23 @@ mod tests {
          src: 14,
       }];
       assert!(replay_ids(&setup, &args));
+      for slot in [64, 72, 88, 124, 132] {
+         let mut overlap = setup;
+         overlap[2] = save(8, slot);
+         overlap[8] = Offset {
+            reg:    0,
+            base:   5,
+            offset: slot,
+         };
+         assert!(!replay_ids(&overlap, &args));
+      }
+      for (offset, valid) in [(127, true), (128, false), (167, false), (168, true)] {
+         let flag = store(Literal(1), 5, offset, 1);
+         let mut flagged = setup.to_vec();
+         flagged.insert(6, flag);
+         let between = [flag, args[0], args[1], args[2]];
+         assert_eq!(replay_ids(&flagged, &between), valid);
+      }
       let mut changed = args;
       changed[0] = Move { dst: 1, src: 6 };
       assert!(!replay_ids(&setup, &changed));

@@ -1432,14 +1432,14 @@ fn user_rows_require_the_menu_vector_and_its_item_stride() {
       },
    };
 
-   let matches = |len, stride, change: &[u8]| {
+   let matches = |cap, ptr, len, stride, change: &[u8]| {
       let isa = Isa::X86_64 { win64: true };
       let mut code = vec![
          0x48, 0x89, 0x55, 0, // spill the vector
          0x31, 0xD2, 0x48, 0x8B, 0x55, 0, // clear and reload it
-         0x48, 0x8B, 0x02, // capacity
+         0x48, 0x8B, 0x42, cap, // capacity
          0x4C, 0x69, 0x42, len, 0x20, 2, 0, 0, // length times 0x220
-         0x4C, 0x8B, 0x4A, 8, // pointer
+         0x4C, 0x8B, 0x4A, ptr, // pointer
       ];
       code.extend_from_slice(change);
       let end = BASE + code.len();
@@ -1447,11 +1447,13 @@ fn user_rows_require_the_menu_vector_and_its_item_stride() {
       let ix = Index::new(&image, isa);
       consumes_menu_items(&ix, &op::decode(&image, isa, BASE, end), stride)
    };
-   assert!(matches(16, 0x220, &[]));
-   assert!(!matches(8, 0x220, &[]));
-   assert!(!matches(16, 0x228, &[]));
-   assert!(!matches(16, 0x220, &[0x48, 0x89, 0x42, 0x10]));
-   assert!(!matches(16, 0x220, &[0x48, 0x83, 0x42, 0x10, 1]));
+   assert!(matches(0, 8, 16, 0x220, &[]));
+   assert!(!matches(8, 8, 16, 0x220, &[]));
+   assert!(!matches(0, 0, 16, 0x220, &[]));
+   assert!(!matches(0, 8, 8, 0x220, &[]));
+   assert!(!matches(0, 8, 16, 0x228, &[]));
+   assert!(!matches(0, 8, 16, 0x220, &[0x48, 0x89, 0x42, 0x10]));
+   assert!(!matches(0, 8, 16, 0x220, &[0x48, 0x83, 0x42, 0x10, 1]));
 }
 
 /// The menus on a person, a channel and a server.

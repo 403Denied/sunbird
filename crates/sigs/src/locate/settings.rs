@@ -1782,6 +1782,13 @@ fn game_activity_edit(ix: &Index<'_>, func: &Func<'_>) -> bool {
    let regs = crate::locate::regs_of(ix, &steps);
    steps.array_windows::<11>().enumerate().any(|(i, branch)| {
       let [tail, head, _, _, _, miss, tag, value, check, reject, byte] = branch;
+      let Op::Imm {
+         reg: tag_reg,
+         value: BOOL_TAG,
+      } = tag.op
+      else {
+         return false;
+      };
       let Op::Load {
          reg,
          base,
@@ -1797,13 +1804,15 @@ fn game_activity_edit(ix: &Index<'_>, func: &Func<'_>) -> bool {
       compares(tail, b"ent_game")
          && compares(head, b"status.show_curr")
          && matches!(miss.op, Op::Branch(_))
-         && matches!(tag.op, Op::Imm {
-            value: BOOL_TAG,
-            ..
-         })
+         && reg != tag_reg
          && crate::locate::stack_arg(ix, at + offset) == Some(4)
          && matches!(check.native, Native::X86(iced_x86::Mnemonic::Cmp))
-         && crate::locate::x86_memory(ix, check) == Some((reg, 0, 8))
+         && crate::locate::rows::decode(ix, check).is_some_and(|cmp| {
+            cmp.op0_kind() == iced_x86::OpKind::Memory
+               && cmp.op1_register().is_gpr64()
+               && cmp.op1_register().number() == usize::from(tag_reg)
+               && crate::locate::memory_operand(&cmp) == Some((reg, 0, 8))
+         })
          && matches!(reject.op, Op::Branch(_))
          && matches!(byte.op, Op::Load { base, offset: 8, size: 1, .. } if base == reg)
    })
@@ -1838,6 +1847,7 @@ fn game_activity_requires_the_fifth_argument_to_be_a_tagged_bool() {
    assert!(!matches(0x30, 1, 1, 8));
    assert!(!matches(0x28, 2, 1, 8));
    assert!(!matches(0x28, 1, 2, 8));
+   assert!(!matches(0x28, 1, 0x11, 8)); // cmp [rcx], rdx instead of the tag in rax
    assert!(!matches(0x28, 1, 1, 16));
 }
 

@@ -917,6 +917,7 @@ fn saved_option_user(
       };
       if at + 2 >= anchor
          || owner != from
+         || tag == owner
          || tag == id
          || src != id
          || frame != base
@@ -972,9 +973,9 @@ fn saved_recipient_requires_both_words_intact() {
       },
    };
 
-   let saved = |tail: &[u8]| {
+   let saved = |owner: u8, tail: &[u8]| {
       let mut code = vec![
-         0x48, 0x8B, 0x01, 0x48, 0x8B, 0x51, 8, // tag, id
+         0x48, 0x8B, owner, 0x48, 0x8B, 0x50 | owner, 8, // tag, id
          0x48, 0x89, 0x55, 32, 0x48, 0x89, 0x45, 16, // save id, tag
          0x48, 0x8B, 0x55, 32, 0x48, 0x8B, 0x45, 16, // reload both
       ];
@@ -985,10 +986,12 @@ fn saved_recipient_requires_both_words_intact() {
       let ix = Index::new(&image, isa);
       saved_option_user(&ix, &op::decode(&image, isa, BASE, end), 4, 5)
    };
-   assert_eq!(saved(&[0x89, 0x45, 24]), Some((16, 32)));
-   assert_eq!(saved(&[0x89, 0x45, 32]), None);
-   assert_eq!(saved(&[0xC6, 0x45, 23, 0]), None);
-   assert_eq!(saved(&[0x89, 0x45, 30]), None);
+   assert_eq!(saved(1, &[0x89, 0x45, 24]), Some((16, 32)));
+   assert_eq!(saved(0, &[]), None); // the tag overwrote the props pointer
+   assert_eq!(saved(1, &[0x89, 0x45, 32]), None);
+   assert_eq!(saved(1, &[0xC6, 0x45, 23, 0]), None);
+   assert_eq!(saved(1, &[0x89, 0x45, 30]), None);
+   assert_eq!(saved(1, &[0x48, 0xC7, 0x45, 16, 0, 0, 0, 0]), None);
 }
 
 /// The frame slots after the `dm-status` load at `anchor`: the row copies the
