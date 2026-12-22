@@ -1177,6 +1177,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "voice message recorder",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || chat::record_voice(ix).map(|found| format!("{found:#x}"))),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "clickable",
       families: DESKTOP,
       run:      |ix| clickable::clickable(ix).map(|found| format!("{found:x?}")),

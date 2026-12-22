@@ -40,6 +40,11 @@ fn needs_message() -> bool {
 ///
 /// `message` points to the live `Message` the row renders, for the call.
 pub unsafe fn rendering(message: *const u8, id: u64) {
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the caller's guarantee.
+   if let Some(channel) = unsafe { crate::context_menu::channel_of(message) } {
+      crate::double_click::pane::note_channel(id, channel);
+   }
    if !needs_message() {
       return;
    }

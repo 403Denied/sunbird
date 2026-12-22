@@ -3968,6 +3968,13 @@ impl ui::Host for Guest {
          .map_err(refusal)
    }
 
+   fn record_voice_message(&mut self, channel: u64) -> Result<(), ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .record_voice(channel)
+         .map_err(refusal)
+   }
+
    fn toast(&mut self, text: String) {
       crate::toast(&text);
    }

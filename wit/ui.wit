@@ -571,6 +571,11 @@ interface ui {
    /// Discord's window handles, which after a shortcut is its key-up. Desktop only, and `failed`
    /// for a message Discord hasn't drawn.
    start-gesture: func(message: snowflake, gesture: gesture) -> result<_, ui-error>;
+   /// Opens Discord's voice message recorder in `channel`, as Record Voice Message in the menu of
+   /// the message box's `+` button does. It runs on the next input like `start-gesture`. Windows and
+   /// Linux only, since phones have a button for it, and `failed` for a channel with no message
+   /// drawn. Discord records nothing for an account it offers no recorder to.
+   record-voice-message: func(channel: snowflake) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;

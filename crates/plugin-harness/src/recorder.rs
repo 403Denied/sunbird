@@ -123,6 +123,8 @@ struct State {
    toasts:   Vec<String>,
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
+   /// The channels the plugins opened the voice message recorder in.
+   voice:    Vec<u64>,
    copied:   Vec<String>,
    /// Text the plugins typed into the message box, oldest first.
    composed: Vec<String>,
@@ -306,6 +308,7 @@ impl Recorder {
             requests: Vec::new(),
             toasts:   Vec::new(),
             opened:   Vec::new(),
+            voice:    Vec::new(),
             copied:   Vec::new(),
             composed: Vec::new(),
             draft:    String::new(),
@@ -512,6 +515,10 @@ impl Recorder {
 
    pub fn banners(&self) -> Vec<(String, String)> {
       self.with(|state| state.banners.clone())
+   }
+
+   pub fn recorders(&self) -> Vec<u64> {
+      self.with(|state| state.voice.clone())
    }
 
    pub fn opened(&self) -> Vec<String> {
@@ -1152,6 +1159,16 @@ impl Platform for Recorder {
    fn start_gesture(&self, message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
       record(format!("start_gesture {message} {gesture:?}"));
       Ok(())
+   }
+
+   fn record_voice(&self, channel: u64) -> Result<(), UiRefusal> {
+      self.with(|state| {
+         if !matches!(state.host, Host::Linux | Host::Windows) {
+            return Err(UiRefusal::NotOnThisPlatform);
+         }
+         state.voice.push(channel);
+         Ok(())
+      })
    }
 
    fn command_added(&self, command: &WasmCommand) -> Result<(), CommandRefusal> {

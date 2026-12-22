@@ -193,6 +193,18 @@ unsafe impl Sync for MenuSymbols {}
 
 static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
+/// The channel `message` is in, once the message menu was located.
+///
+/// # Safety
+/// `message` points to a live `Message`.
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub unsafe fn channel_of(message: *const u8) -> Option<u64> {
+   let at = MENU_SYMS.get()?.channel_id_offset;
+   // SAFETY: the located field of the caller's live message.
+   let channel = unsafe { message.add(at).cast::<u64>().read_unaligned() };
+   (channel != 0).then_some(channel)
+}
+
 /// Each detour's own original, stored right after the hook that made it: a
 /// detour without one has nowhere to send the call.
 static ROWS_ORIG: [OnceLock<MenuRowsFn>; 4] = [const { OnceLock::new() }; 4];

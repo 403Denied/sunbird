@@ -1516,6 +1516,11 @@ impl Platform for Desktop {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn record_voice(&self, channel: u64) -> Result<(), UiRefusal> {
+      double_click::pane::queue_voice(channel)
+   }
+
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())

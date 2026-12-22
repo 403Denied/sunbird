@@ -2070,6 +2070,12 @@ impl App {
       RECORDER.show_settings(false);
    }
 
+   /// The channels the plugin opened the voice message recorder in.
+   #[must_use]
+   pub fn recorders(&self) -> Vec<u64> {
+      RECORDER.recorders()
+   }
+
    /// The links the plugin opened in the browser.
    #[must_use]
    pub fn opened(&self) -> Vec<String> {

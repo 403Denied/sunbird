@@ -441,6 +441,9 @@ pub static DELETE_COMMAND: Locator<DeleteCommand> =
    Locator::new("chat::delete_command", |ix| chat::delete_command(ix));
 pub static PANE_COMMANDS: Locator<PaneCommands> =
    Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static RECORD_VOICE: Locator<usize> =
+   Locator::new("chat::record_voice", |ix| chat::record_voice(ix));
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
@@ -640,6 +643,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWS,
       &DELETE_COMMAND,
       &PANE_COMMANDS,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &RECORD_VOICE,
       &SCENE_DRAW,
       #[cfg(all(windows, x86_desktop))]
       &PICTURE_DRAW,

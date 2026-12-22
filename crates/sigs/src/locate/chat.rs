@@ -77,6 +77,99 @@ pub fn pane_commands(ix: &Index<'_>) -> Found<PaneCommands> {
    })
 }
 
+/// The handler of "Record Voice Message" in the message box's `+` menu.
+///
+/// It is `fn(pane: &WeakEntity<ChatPaneView>, app: &&mut App, channel_id:
+/// &u64, window: &mut Window)`, the shape of [`PaneCommands`]' handlers.
+///
+/// The menu's builder constructs the item, then names it by its id. The
+/// closure's vtable is loaded a few small calls below the constructor:
+///
+/// ```text
+/// call item_ctor; ..; lea rdx, ["record-voice-message"]; mov ecx, 14h; call with_id
+/// ```
+pub fn record_voice(ix: &Index<'_>) -> Found<usize> {
+   const ID: &[u8] = b"record-voice-message";
+   /// Calls before the id's load among which the constructor is.
+   const CALLS: usize = 3;
+   const DEPTH: usize = 3;
+   const SMALL: usize = 0x200;
+   let ids = ix.text(ID);
+   let views = ix.text(b"discord_desktop_chat::chat::pane::ChatPaneView");
+   let loads = |func: &Func<'_>, targets: &[usize]| {
+      func
+         .flat_steps()
+         .iter()
+         .any(|step| matches!(step.op, Op::Addr { target, .. } if targets.contains(&target)))
+   };
+   let mut level = Vec::new();
+   for builder in ix.literal(ID) {
+      let steps = builder.flat_steps();
+      for (at, _) in steps
+         .iter()
+         .enumerate()
+         .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if ids.contains(&target)))
+      {
+         level.extend(
+            steps[..at]
+               .iter()
+               .rev()
+               .filter_map(|step| builder.callee(step))
+               .take(CALLS),
+         );
+      }
+   }
+   let mut found = Vec::new();
+   for _ in 0..DEPTH {
+      let mut next = Vec::new();
+      for func in level
+         .iter()
+         .filter_map(|&start| ix.function(start))
+         .filter(|func| func.size() <= SMALL)
+      {
+         for step in &func.flat_steps() {
+            next.extend(func.callee(step));
+            let Op::Addr { target: vtable, .. } = step.op else {
+               continue;
+            };
+            found.extend(closure_calls(ix, vtable).filter(|handler| loads(handler, &views)));
+         }
+      }
+      level = next;
+   }
+   let mut found = found
+      .iter()
+      .map(|handler| handler.start)
+      .filter(|&handler| menu_item_runs(ix, ID, handler))
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   one("the voice message recorder's handler", &found)
+}
+
+/// What the closure of `vtable` calls from its `call` slot, nothing where
+/// `vtable` is none.
+fn closure_calls<'ix>(ix: &'ix Index<'_>, vtable: usize) -> impl Iterator<Item = Func<'ix>> {
+   const CALL: usize = 0x28;
+   let aligned = ix
+      .image
+      .read_usize(vtable + 0x10)
+      .is_some_and(|align| align.is_power_of_two() && align <= 16);
+   aligned
+      .then(|| ix.image.read_usize(vtable + CALL))
+      .flatten()
+      .and_then(|call| ix.function(call))
+      .into_iter()
+      .flat_map(move |call| {
+         call
+            .flat_steps()
+            .iter()
+            .filter_map(|step| call.callee(step))
+            .filter_map(|callee| ix.function(callee))
+            .collect::<Vec<_>>()
+      })
+}
+
 /// Where every message command runs, with the number Delete has there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeleteCommand {
