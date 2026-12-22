@@ -46,6 +46,22 @@ type BuildFn = unsafe extern "C" fn(
    Word,
    Word,
 ) -> *mut u8;
+type WideBuildFn = unsafe extern "C" fn(
+   *mut u8,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+   Word,
+) -> *mut u8;
 
 /// Discord's emoji search keeps its first 20 matches (gbd95647), and plugin
 /// rows stop at as many.
@@ -83,6 +99,7 @@ struct Registration {
 
 static FOUND: OnceLock<Autocomplete> = OnceLock::new();
 static BUILD: OnceLock<BuildFn> = OnceLock::new();
+static WIDE_BUILD: OnceLock<WideBuildFn> = OnceLock::new();
 static ROWS: RwLock<Vec<Registration>> = RwLock::new(Vec::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -100,28 +117,42 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let target = found.build;
+   let args = found.args;
    let _ = FOUND.set(found);
-   // SAFETY: the x64 locator verifies the first argument is the return slot and
-   // exactly twelve integer words include it. The native C ABI forwards the
-   // Win64 shadow space and eight stack arguments, or the six SysV stack
-   // arguments, before inspecting out.
-   let Some(orig) = (unsafe {
-      crate::hook::<BuildFn>(
-         image,
-         target,
-         build as *const () as usize,
-         "autocomplete: hook failed",
-      )
-   }) else {
-      return;
+   // SAFETY: the locator checks the return slot and the exact number of
+   // integer words. Keep separate signatures for both versions.
+   let installed = unsafe {
+      match args {
+         12 => {
+            crate::hook::<BuildFn>(
+               image,
+               target,
+               build as *const () as usize,
+               "autocomplete: hook failed",
+            )
+            .is_some_and(|orig| BUILD.set(orig).is_ok())
+         },
+         14 if cfg!(windows) => {
+            crate::hook::<WideBuildFn>(
+               image,
+               target,
+               build_wide as *const () as usize,
+               "autocomplete: hook failed",
+            )
+            .is_some_and(|orig| WIDE_BUILD.set(orig).is_ok())
+         },
+         _ => false,
+      }
    };
-   let _ = BUILD.set(orig);
-   log::info!("autocomplete: hooked {target:#x}");
+   if installed {
+      log::info!("autocomplete: hooked {target:#x}");
+   }
 }
 
 pub fn added(completions: WasmCompletions) -> Result<(), UiRefusal> {
    let (alloc, dealloc) = crate::discord::host_allocator();
-   if BUILD.get().is_none() || alloc.is_none() || dealloc.is_none() {
+   if (BUILD.get().is_none() && WIDE_BUILD.get().is_none()) || alloc.is_none() || dealloc.is_none()
+   {
       return Err(UiRefusal::NotFoundInThisBuild);
    }
    let rows: Vec<_> = completions
@@ -186,6 +217,37 @@ unsafe extern "C" fn build(
    let original = *BUILD.wait();
    // SAFETY: forwards Discord's arguments to the original builder.
    let ret = unsafe { original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+   // SAFETY: the original builder has initialized the state.
+   unsafe { after_build(out) };
+   ret
+}
+
+unsafe extern "C" fn build_wide(
+   out: *mut u8,
+   a1: Word,
+   a2: Word,
+   a3: Word,
+   a4: Word,
+   a5: Word,
+   a6: Word,
+   a7: Word,
+   a8: Word,
+   a9: Word,
+   a10: Word,
+   a11: Word,
+   a12: Word,
+   a13: Word,
+) -> *mut u8 {
+   let original = *WIDE_BUILD.wait();
+   // SAFETY: pass all fourteen words unchanged, then use the initialized state.
+   unsafe {
+      let ret = original(out, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
+      after_build(out);
+      ret
+   }
+}
+
+unsafe fn after_build(out: *mut u8) {
    if ACTIVE.load(Ordering::Acquire)
       && !out.is_null()
       && let Some(found) = FOUND.get()
@@ -194,7 +256,6 @@ unsafe extern "C" fn build(
       // owns on this thread.
       let _ = std::panic::catch_unwind(|| unsafe { append(found, out) });
    }
-   ret
 }
 
 /// Appends the rows matching an open `:` query to the state at `state`.

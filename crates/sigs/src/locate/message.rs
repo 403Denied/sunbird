@@ -524,13 +524,8 @@ pub const TIME_ARGS: usize = 9;
 
 /// The 8-byte stores into the returned view, as each step's index, the
 /// register stored and the view's offset, when `steps` read the row's message
-/// and id off the first argument and store an id at `view.message_id`.
-fn view_stores(
-   isa: Isa,
-   steps: &[Step],
-   row: &MessageRow,
-   body: &MessageBody,
-) -> Option<Vec<(usize, Reg, isize)>> {
+/// and id off the first argument.
+fn view_stores(isa: Isa, steps: &[Step], row: &MessageRow) -> Option<Vec<(usize, Reg, isize)>> {
    let (mut rc, mut id) = (false, false);
    flow::follow(isa, steps, isa.slot_arg(0)?, |step, holds| {
       if let Op::Load {
@@ -545,6 +540,9 @@ fn view_stores(
          id |= usize::try_from(offset) == Ok(row.id);
       }
    });
+   if !(rc && id) {
+      return None;
+   }
    let mut stores = Vec::<(usize, Reg, isize)>::new();
    let mut index = 0;
    flow::follow(isa, steps, isa.sret(), |step, holds| {
@@ -565,10 +563,6 @@ fn view_stores(
       }
       index += 1;
    });
-   let message_id = isize::try_from(body.message_id).ok()?;
-   if !(rc && id && stores.iter().any(|&(_, _, offset)| offset == message_id)) {
-      return None;
-   }
    Some(stores)
 }
 
@@ -587,7 +581,12 @@ fn times(
    let (first, sret) = (isa.slot_arg(0)?, isa.sret());
    let steps = super::framed_steps(func);
 
-   let stores = view_stores(isa, &steps, row, body)?;
+   let stores = view_stores(isa, &steps, row)?;
+   let message_id = isize::try_from(body.message_id).ok()?;
+   let direct_id = stores.iter().any(|&(_, _, offset)| offset == message_id);
+   if !direct_id && !matches!(isa, Isa::X86_64 { win64: true }) {
+      return None;
+   }
 
    // Calls returning into a frame slot, with the slot of the `String` their
    // source argument points at (from 101652 it is that string's own pointer)
@@ -643,12 +642,6 @@ fn times(
       let to = fields.next()?;
       fields.all(|other| other == to).then_some(to)
    };
-   let full = calls.windows(2).position(|pair| {
-      let [(full_slot, _, full), (_, from, _)] = pair else {
-         return false;
-      };
-      *full && *from == Some(*full_slot)
-   })?;
    // From 101652 the tooltip returns into a slot other calls use too and is
    // moved to its own before the next one.
    let result = |call: usize| {
@@ -659,16 +652,54 @@ fn times(
          .find_map(|&(.., to)| field(to))
          .or_else(|| field(slot))
    };
+   let (header, tooltip) = time_fields(&calls, result, body.message_id, direct_id)?;
    let registers = (0..16).take_while(|&n| isa.arg(n).is_some()).count();
    Some(MessageTimes {
-      func:       func.start,
+      func: func.start,
       // arm64 passes the slot in `x8`, past the argument registers.
-      args:       super::stack_arity(ix, func).unwrap_or(registers)
-         + usize::from(isa == Isa::Aarch64),
-      header:     usize::try_from(result(full.checked_sub(1)?)?).ok()?,
-      tooltip:    usize::try_from(result(full + 1)?).ok()?,
+      args: super::stack_arity(ix, func).unwrap_or(registers) + usize::from(isa == Isa::Aarch64),
+      header,
+      tooltip,
       message_id: body.message_id,
    })
+}
+
+/// Windows 2.0.101989 has two full date conversions and no separate
+/// word store at the id field the body builder reads. Require all
+/// complete header and tooltip pairs to agree and leave that field clear.
+fn time_fields(
+   calls: &[(isize, Option<isize>, bool)],
+   result: impl Fn(usize) -> Option<isize>,
+   message_id: usize,
+   direct_id: bool,
+) -> Option<(usize, usize)> {
+   const WORD: usize = size_of::<u64>();
+   let mut full = calls
+      .windows(2)
+      .enumerate()
+      .filter_map(|(i, pair)| (pair[0].2 && pair[1].1 == Some(pair[0].0)).then_some(i));
+   let resolve = |i: usize| {
+      Some((
+         usize::try_from(result(i.checked_sub(1)?)?).ok()?,
+         usize::try_from(result(i + 1)?).ok()?,
+      ))
+   };
+   if direct_id {
+      return resolve(full.next()?);
+   }
+   let mut pairs = full.filter_map(resolve);
+   let (header, tooltip) = pairs.next()?;
+   if !pairs.all(|other| other == (header, tooltip)) {
+      return None;
+   }
+   // Both String and SmolStr occupy three words.
+   let mut fields = [(header, 3 * WORD), (tooltip, 3 * WORD), (message_id, WORD)];
+   fields.sort_unstable();
+   (fields.iter().all(|&(start, _)| start.is_multiple_of(WORD))
+      && fields
+         .windows(2)
+         .all(|pair| pair[1].0 - pair[0].0 >= pair[0].1))
+   .then_some((header, tooltip))
 }
 
 /// `steps` without the loads and pops that put a register back from the slot
@@ -869,4 +900,48 @@ fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
          _ => None,
       }
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::time_fields;
+
+   const CALLS: [(isize, Option<isize>, bool); 6] = [
+      (0, None, false),
+      (1, None, true),
+      (2, Some(1), false),
+      (3, None, false),
+      (4, None, true),
+      (5, Some(4), false),
+   ];
+
+   #[test]
+   fn only_complete_time_pairs_must_agree() {
+      let fields = |first| {
+         let results = [first, None, Some(32), Some(8), None, Some(32)];
+         time_fields(&CALLS, |i| results[i], 0, false)
+      };
+      assert_eq!(fields(None), Some((8, 32)));
+      assert_eq!(fields(Some(8)), Some((8, 32)));
+      assert_eq!(fields(Some(56)), None);
+   }
+
+   #[test]
+   fn direct_id_keeps_the_first_full_date() {
+      let results = [Some(8), None, Some(32), Some(56), None, Some(80)];
+      assert_eq!(time_fields(&CALLS, |i| results[i], 0, true), Some((8, 32)));
+   }
+
+   #[test]
+   fn time_fields_cannot_overlap_each_other_or_the_id() {
+      let fields = |id, tooltip| {
+         let results = [Some(8), None, Some(tooltip)];
+         time_fields(&CALLS[..3], |i| results[i], id, false)
+      };
+      assert_eq!(fields(0, 24), None);
+      assert_eq!(fields(16, 32), None);
+      assert_eq!(fields(48, 32), None);
+      assert_eq!(fields(0, 33), None);
+      assert_eq!(fields(56, 32), Some((8, 32)));
+   }
 }

@@ -41,7 +41,7 @@ const GROUP: [isize; 4] = [0, 8, 0x10, 0x18];
 pub const NONE: u8 = 0xFF;
 /// Which argument of the row is its group.
 const GATE: usize = 2;
-/// How many arguments the row takes.
+/// The original row takes five arguments.
 const ROW_ARGS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -54,8 +54,10 @@ pub struct Folds {
    /// The word of a message that is all ones unless it starts something, like
    /// a summary, that a group can't reach across.
    pub start:    usize,
-   /// `row(_, _, &group, u32, u32)`.
+   /// `row(_, _, &group, ..)`.
    pub row:      usize,
+   /// Windows 2.0.101989 passes a sixth word to the renderer.
+   pub row_six:  bool,
    /// The first message's id in the row's group.
    pub first:    usize,
    /// The row's call of `label(out, kind: u8, count, authors, len) -> out`,
@@ -89,7 +91,8 @@ pub fn folds(ix: &Index<'_>) -> Found<Folds> {
    // System V passes all of them in registers.
    let on_stack = ix.isa.arg(ROW_ARGS - 1).is_none().then_some(ROW_ARGS);
    let args = stack_arity(ix, &row);
-   if args != on_stack {
+   let row_six = ix.isa == (crate::index::Isa::X86_64 { win64: true }) && args == Some(6);
+   if args != on_stack && !row_six {
       return Err(format!("the folded row takes {args:?} arguments"));
    }
    let (kept, revision) = kept(ix, group)?;
@@ -98,6 +101,7 @@ pub fn folds(ix: &Index<'_>) -> Found<Folds> {
       id,
       start,
       row: row.start,
+      row_six,
       first: first(ix, &steps, at)?,
       label: label.at,
       kept,
