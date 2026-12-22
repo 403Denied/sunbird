@@ -97,6 +97,10 @@ pub unsafe fn workspace(app: *mut c_void) -> Option<Context> {
 /// acks them the way the menu row does, and returns once Discord's ack went
 /// through.
 pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
+   // Discord sends no bulk acknowledgement when no menu action runs.
+   if guilds.is_empty() {
+      return Ok(());
+   }
    let (shape, handler) = *HANDLER.get().ok_or(DiscordError::NotInBuild {
       what: "the server menu's Mark As Read",
    })?;
@@ -140,4 +144,9 @@ pub fn mark_read(guilds: &[u64]) -> Result<(), DiscordError> {
       },
       Err(_) => Err(DiscordError::NotSent { path: ACK }),
    }
+}
+
+#[test]
+fn marking_no_servers_read_needs_no_client() {
+   assert!(mark_read(&[]).is_ok());
 }
