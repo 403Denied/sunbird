@@ -17,7 +17,6 @@ use crate::{
       Statement,
       bare,
       comments,
-      declarations,
       split_once,
       statements,
    },
@@ -75,6 +74,17 @@ impl Scope {
          (self, mode),
          (Self::Both, _) | (Self::Dark, ThemeMode::Dark) | (Self::Light, ThemeMode::Light)
       )
+   }
+
+   /// The scope of a block of `inner` inside one of this scope, `None` where
+   /// no mode is in both.
+   const fn and(self, inner: Self) -> Option<Self> {
+      match (self, inner) {
+         (Self::Both, scope) | (scope, Self::Both) => Some(scope),
+         (Self::Dark, Self::Dark) => Some(Self::Dark),
+         (Self::Light, Self::Light) => Some(Self::Light),
+         _ => None,
+      }
    }
 }
 
@@ -237,16 +247,18 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    (clean, meta)
 }
 
-/// Extracts `--name: value` declarations from a single declaration block body.
-fn parse_declarations(body: &str, out: &mut BTreeMap<String, String>) {
-   for (name, raw_val) in declarations(body, 0).filter_map(|declaration| declaration.said.ok()) {
-      if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
-         continue;
-      }
-      let val = strip_important(raw_val);
-      if !val.is_empty() {
-         out.insert(name.to_ascii_lowercase(), val.to_owned());
-      }
+/// Adds the variable `declaration` sets to `vars`, when it is one.
+fn read_var(declaration: &str, vars: &mut BTreeMap<String, String>) {
+   let Some((name, value)) = declaration.split_once(':') else {
+      return;
+   };
+   let name = name.trim();
+   if !name.starts_with("--") || name.contains([' ', '\t', '\r', '\n', '{', '}', '(', ')']) {
+      return;
+   }
+   let value = strip_important(value);
+   if !value.is_empty() {
+      vars.insert(name.to_ascii_lowercase(), value.to_owned());
    }
 }
 
@@ -298,71 +310,34 @@ pub fn parse_css(css: &str) -> ParsedCss {
       meta,
       ..ParsedCss::default()
    };
-   let found_block = parse_blocks(&clean, 0, None, &mut parsed);
-
-   // Support bare `--var: val;` quick-css snippets without a selector block.
-   if !found_block {
-      parse_declarations(&clean, &mut parsed.root);
-   }
-
+   read_vars(&clean, Scope::Both, 0, &mut parsed);
    parsed
 }
 
-fn parse_blocks(
-   clean: &str,
-   depth: usize,
-   forced_scope: Option<Scope>,
-   parsed: &mut ParsedCss,
-) -> bool {
-   if depth > MAX_MEDIA_DEPTH {
-      return false;
-   }
-   let mut found_block = false;
-   for Statement { head, body, .. } in statements(clean, 0).0 {
-      let (selector, Some((body, _))) = (head, body) else {
+/// Reads the variables of `text`, which is in `scope`, and of the blocks of a
+/// mode inside it.
+fn read_vars(text: &str, scope: Scope, depth: usize, parsed: &mut ParsedCss) {
+   for Statement { head, body, .. } in statements(text, 0).0 {
+      let Some((body, _)) = body else {
+         let vars = match scope {
+            Scope::Both => &mut parsed.root,
+            Scope::Dark => &mut parsed.dark,
+            Scope::Light => &mut parsed.light,
+         };
+         read_var(head, vars);
          continue;
       };
-      found_block = true;
-
-      // Honor `@media (prefers-color-scheme: dark|light)` up to `MAX_MEDIA_DEPTH`
-      // without re-stripping comments, and skip other at-rules.
-      if selector.starts_with('@') {
-         if depth < MAX_MEDIA_DEPTH
-            && body.contains('{')
-            && let Some(media_scope) = classify_media(selector)
-         {
-            let combined = match (forced_scope, media_scope) {
-               (None, s) => Some(s),
-               (Some(prev), s) if prev == s => Some(s),
-               _ => None,
-            };
-            if let Some(next_scope) = combined {
-               parse_blocks(body, depth + 1, Some(next_scope), parsed);
-            }
-         }
-         continue;
+      let inner = if head.starts_with('@') {
+         classify_media(head)
+      } else {
+         classify_selector(head)
+      };
+      if depth < MAX_MEDIA_DEPTH
+         && let Some(scope) = inner.and_then(|inner| scope.and(inner))
+      {
+         read_vars(body, scope, depth + 1, parsed);
       }
-
-      let Some(sel_scope) = classify_selector(selector) else {
-         continue;
-      };
-      let effective = match (forced_scope, sel_scope) {
-         (None, s) => Some(s),
-         (Some(f), Scope::Both) => Some(f),
-         (Some(f), s) if f == s => Some(f),
-         _ => None,
-      };
-      let Some(scope) = effective else {
-         continue;
-      };
-      let target = match scope {
-         Scope::Both => &mut parsed.root,
-         Scope::Dark => &mut parsed.dark,
-         Scope::Light => &mut parsed.light,
-      };
-      parse_declarations(body, target);
    }
-   found_block
 }
 
 const MAX_VAR_DEPTH: usize = 16;

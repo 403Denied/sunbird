@@ -584,6 +584,20 @@ mod tests {
       assert!(problems[1].why.contains("inside a mode"));
    }
 
+   /// A variable goes to the scope it is written in, wherever the element
+   /// rules take one without a word.
+   #[test]
+   fn a_variable_goes_to_the_scope_it_is_in() {
+      let spec = ThemeSpec::parse_css(
+         "--bare: 1; #a { gap: 1px; } .theme-dark { :root { --in-dark: 1; } .theme-light { \
+          --never: 1; } }\n@media (prefers-color-scheme: light) { --in-light: 1; } .foo, :root { \
+          --listed: 1; } --last: 1;",
+      );
+      assert_eq!(spec.root.keys().collect::<Vec<_>>(), ["--bare", "--last", "--listed"]);
+      assert_eq!(spec.dark.keys().collect::<Vec<_>>(), ["--in-dark"]);
+      assert_eq!(spec.light.keys().collect::<Vec<_>>(), ["--in-light"]);
+   }
+
    /// Quick CSS reads on after the theme, as one sheet: its variables win
    /// in the theme's rules, the theme's are its own too, its rules come last,
    /// and each keeps its own problems.
