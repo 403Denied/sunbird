@@ -49,7 +49,7 @@ fn controls() -> Result<StreamControls, DiscordError> {
 /// On builds with a native picker, confirm a plugin's selected source in
 /// Discord before handing it to the ordinary source tile. Dismissing the
 /// dialog must never schedule a start or leave an audio override behind.
-fn confirm_source(source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
+fn confirm_source(source: &str, sound: Option<bool>) -> Result<String, DiscordError> {
    use crate::modal::{
       self,
       ChoiceOption,
@@ -88,11 +88,15 @@ fn confirm_source(source: &str, sound: Option<bool>) -> Result<(), DiscordError>
    if !confirmed(answer, &name, || sources::label(source)) {
       return Err(cancel);
    }
-   Ok(())
+   Ok(name)
 }
 
 fn confirmed(answer: i32, shown: &str, current: impl FnOnce() -> Option<String>) -> bool {
-   answer == 1 && current().as_deref() == Some(shown)
+   answer == 1 && still_available(Some(shown), current)
+}
+
+fn still_available(shown: Option<&str>, current: impl FnOnce() -> Option<String>) -> bool {
+   shown.is_none_or(|name| current().as_deref() == Some(name))
 }
 
 #[test]
@@ -103,6 +107,7 @@ fn sharing_requires_the_same_source_after_confirmation() {
    assert!(!confirmed(-1, "Screen 1", source));
    assert!(!confirmed(1, "Screen 2", source));
    assert!(!confirmed(1, "Screen 1", || None));
+   assert!(still_available(None, || panic!("no picker on this build")));
 }
 
 fn owned(text: &str) -> Result<[usize; 3], DiscordError> {
@@ -130,9 +135,10 @@ pub fn share(source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
    if sound::pending() {
       return Err(DiscordError::NotSent { path: "Go Live" });
    }
-   if found.native_picker {
-      confirm_source(&source, sound)?;
-   }
+   let shown = found
+      .native_picker
+      .then(|| confirm_source(&source, sound))
+      .transpose()?;
    crate::gpui_actions::with_window(move |window, app| {
       if phoenix_runtime::account::current_user() != Some(user) {
          return Err(DiscordError::NoSession);
@@ -151,6 +157,11 @@ pub fn share(source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
    crate::gpui_actions::with_window(move |window, app| {
       if phoenix_runtime::account::current_user() != Some(user) {
          return Err(DiscordError::NoSession);
+      }
+      // The two window renders can each wait several seconds. Reject a
+      // source that disappeared or changed after the user confirmed it.
+      if !still_available(shown.as_deref(), || sources::label(&source)) {
+         return Err(DiscordError::NotSent { path: "Go Live" });
       }
       let mut text = owned(&source)?;
       sound::arm(&source, sound, user);
