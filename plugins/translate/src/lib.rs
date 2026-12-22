@@ -23,6 +23,7 @@ use sunbird::plugin::{
       write,
    },
    settings,
+   types::Icon,
    ui::{
       Action,
       Choice as UiChoice,
@@ -35,6 +36,7 @@ use sunbird::plugin::{
       UiError,
       add_menu_action,
       add_message_action,
+      add_message_button,
       decorate,
       toast,
    },
@@ -66,7 +68,7 @@ struct Options {
                      desktop, Translate new messages in a channel's menu adds it here",
       default = ""
    )]
-   channels:   String,
+   channels:     String,
    #[setting(
       key = "servers",
       title = "Servers",
@@ -75,14 +77,14 @@ struct Options {
                      A few are translated at a time, and the rest of a busy server's are skipped",
       default = ""
    )]
-   servers:    String,
+   servers:      String,
    #[setting(
       key = "target",
       title = "Target language",
       description = "Language code to translate into, like en or de",
       default = "en"
    )]
-   target:     String,
+   target:       String,
    #[setting(
       key = "service",
       title = "Service",
@@ -90,7 +92,7 @@ struct Options {
                      Google when Kagi has no token or runs out of quota",
       default = Service::Google
    )]
-   service:    Service,
+   service:      Service,
    #[setting(
       key = "kagiToken",
       title = "Kagi session token",
@@ -98,7 +100,14 @@ struct Options {
       default = "",
       secret
    )]
-   kagi_token: String,
+   kagi_token:   String,
+   #[setting(
+      key = "hoverButton",
+      title = "Hover button",
+      description = "Also show Translate in the toolbar over a hovered message (Desktop)",
+      default = false
+   )]
+   hover_button: bool,
 }
 
 const GOOGLE_KEY: &str = "AIzaSyDLEeFI5OtFBwYBIoK_jj5m32rZK5CkCXA";
@@ -164,6 +173,7 @@ thread_local! {
    static DECORATOR: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static HOOKS: RefCell<Option<Subscription>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<Action>> = const { RefCell::new(None) };
    static UNLISTED: Cell<usize> = const { Cell::new(0) };
    static MENUS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
 }
@@ -479,16 +489,46 @@ async fn translate_message(id: u64, content: &str, automatic: bool) {
    show_under(id, format!("{} ({})", translation.text, translation.label));
 }
 
+/// The Translate row, also the hover button with its tooltip and icon.
+fn translate_action() -> MessageAction {
+   MessageAction {
+      row:         UiChoice {
+         label:  "Translate".to_owned(),
+         icon:   Some(Icon::Mana("Language".to_owned())),
+         danger: false,
+      },
+      priority:    0,
+      conditional: true,
+      children:    vec![],
+   }
+}
+
+/// Adds or removes the hover button. Phones have none, so a refusal only logs.
+fn show_button(on: bool) {
+   if !on {
+      BUTTON.set(None);
+      return;
+   }
+   if BUTTON.with_borrow(Option::is_some) {
+      return;
+   }
+   match add_message_button(0, &translate_action()) {
+      Ok(button) => BUTTON.set(Some(button)),
+      Err(err) => write(Level::Warn, &format!("no hover button: {err:?}")),
+   }
+}
+
 struct Translate;
 
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [gateway, http],
    description: "Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google",
-   version: "0.3.2",
+   version: "0.4.0",
    author: "amaanq",
-   // The first loader with settings.set, which the menus write through.
-   min_sunbird: "2026.12.19.1820",
+   // The first loader with ui.add_message_button, newer than settings.set, which
+   // the menus write through.
+   min_sunbird: "2026.12.20.1653",
 )]
 impl Plugin for Translate {
    async fn init() -> Result<(), String> {
@@ -498,16 +538,7 @@ impl Plugin for Translate {
          author:  None,
       })?;
       let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
-      let action = add_message_action(0, &MessageAction {
-         row:         UiChoice {
-            label:  "Translate".to_owned(),
-            icon:   None,
-            danger: false,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
-      })?;
+      let action = add_message_action(0, &translate_action())?;
       DECORATOR.set(Some(decorator));
       HOOKS.set(Some(subscription));
       ACTION.set(Some(action));
@@ -530,7 +561,12 @@ impl Plugin for Translate {
          .filter_map(|(tag, target, label)| menu_row(tag, target, label))
          .collect(),
       );
+      show_button(Options::load().hover_button);
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      show_button(options.hover_button);
    }
 
    fn menu_action_visible(tag: u32, _target: MenuTarget, id: u64) -> bool {

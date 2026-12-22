@@ -99,6 +99,31 @@ scenario!(draws_the_translation_under_the_message, |app| {
    assert_eq!(under(app, 900), ["hello (Spanish)"]);
 });
 
+scenario!(translates_from_the_toolbar_while_the_setting_is_on, |app| {
+   google(app, "hello", "es");
+   assert!(app.message_buttons().is_empty());
+
+   app.setting("hoverButton").switch(true);
+
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      assert!(app.message_buttons().is_empty());
+      app.action().press(&Message::new(900).saying("hola"));
+   } else {
+      let buttons = app.message_buttons();
+      let [button] = &buttons[..] else {
+         panic!("{} toolbar buttons", buttons.len());
+      };
+      assert!(!button.shown_on(&Message::new(901)));
+      let message = Message::new(900).saying("hola");
+      assert!(button.shown_on(&message));
+      button.press(&message);
+   }
+   assert_eq!(under(app, 900), ["hello (Spanish)"]);
+
+   app.setting("hoverButton").switch(false);
+   assert!(app.message_buttons().is_empty());
+});
+
 scenario!(says_when_the_message_is_in_the_target_language, |app| {
    google(app, "hello", "en");
 
