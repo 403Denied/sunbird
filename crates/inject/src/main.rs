@@ -559,7 +559,9 @@ mod windows {
          .next()
          .filter(|dir| !dir.is_empty())
          .context("--discord needs the folder Discord Phoenix is installed in")?;
-      Ok(Some(PathBuf::from(dir)))
+      // Discord runs from its own folder. Keep the install path valid there
+      // on restart and in discord.txt when opened through a shortcut.
+      Ok(Some(std::path::absolute(dir)?))
    }
 
    /// Whether `args` hand the launcher a DLL: a dev run, which installs
@@ -587,7 +589,12 @@ mod windows {
 
    /// The saved Discord install, while it still holds Phoenix.
    fn saved_app(home: &Path) -> Option<PathBuf> {
-      let saved = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
+      let raw = fs::read_to_string(home.join(DISCORD_FILE)).ok()?;
+      let raw = raw.trim();
+      if raw.is_empty() {
+         return None;
+      }
+      let saved = std::path::absolute(raw).ok()?;
       if let Some(app) = crate::discord::app_in(&saved) {
          return Some(app);
       }
@@ -617,13 +624,12 @@ mod windows {
       installing: bool,
       wanted: Option<Channel>,
    ) -> misstep::Result<Option<PathBuf>> {
-      let var = env::var_os(DISCORD_VAR)
-         .filter(|dir| !dir.is_empty())
-         .map(PathBuf::from);
+      let var = env::var_os(DISCORD_VAR).filter(|dir| !dir.is_empty());
       let mut pins = None;
       let (mut app, mut save) = if let Some(dir) = asked {
          (crate::discord::app_in(&dir).unwrap_or(dir), installing)
       } else if let Some(dir) = var {
+         let dir = std::path::absolute(dir)?;
          (crate::discord::app_in(&dir).unwrap_or(dir), false)
       } else if let Some(app) = saved_app(home).filter(|_| !installing) {
          (app, false)
@@ -2163,9 +2169,45 @@ mod windows {
             Some("C:\\Canary".into())
          );
          assert_eq!(given.next().as_deref(), Some("--".as_ref()));
+         let mut relative = args(&["--discord", r".\Discord Canary"]);
+         assert_eq!(
+            super::discord_arg(&mut relative).unwrap(),
+            Some(std::env::current_dir().unwrap().join("Discord Canary"))
+         );
          assert_eq!(super::discord_arg(&mut args(&["x.dll"])).unwrap(), None);
          assert!(super::discord_arg(&mut args(&["--discord"])).is_err());
          assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
+      }
+
+      #[test]
+      fn saved_app_ignores_blank_and_normalizes_relative_entries() {
+         let root = std::env::temp_dir().join(format!("sunbird-saved-{}", std::process::id()));
+         let _ = std::fs::remove_dir_all(&root);
+         std::fs::create_dir_all(&root).unwrap();
+         std::fs::write(root.join(super::DISCORD_FILE), "   \n").unwrap();
+         assert_eq!(super::saved_app(&root), None);
+         // A relative path pointing at an install holding Update.exe resolves
+         // to an absolute path when the test temp dir shares a drive with cwd.
+         let install = root.join("Discord Canary");
+         std::fs::create_dir_all(&install).unwrap();
+         std::fs::write(install.join("Update.exe"), b"").unwrap();
+         let cwd = std::env::current_dir().unwrap();
+         if cwd.components().next() == install.components().next() {
+            let mut up = std::path::PathBuf::new();
+            for _ in cwd.components().skip(2) {
+               up.push("..");
+            }
+            for part in install.components().skip(2) {
+               up.push(part.as_os_str());
+            }
+            std::fs::write(
+               root.join(super::DISCORD_FILE),
+               up.as_os_str().as_encoded_bytes(),
+            )
+            .unwrap();
+            assert_eq!(super::saved_app(&root), Some(install));
+         }
+         let _ = std::fs::remove_dir_all(&root);
       }
 
       #[test]
