@@ -5,6 +5,11 @@
 
 use std::{
    collections::HashSet,
+   hash::{
+      BuildHasher,
+      BuildHasherDefault,
+      DefaultHasher,
+   },
    sync::{
       Arc,
       Mutex,
@@ -34,8 +39,21 @@ use crate::mana_theme::{
 /// A message's markup and the names it shows.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prepared {
-   pub markup: Markup,
-   pub names:  Names,
+   pub markup:  Markup,
+   pub names:   Names,
+   source_hash: u64,
+}
+
+const SPOILER_HASH: BuildHasherDefault<DefaultHasher> = BuildHasherDefault::new();
+
+impl Prepared {
+   /// Dialogs share message zero, and one message can have several accessories.
+   /// Hash the text once at preparation so redraws only hash four numbers.
+   pub fn spoiler_key(&self, message: u64, line: usize, span: usize) -> u64 {
+      SPOILER_HASH
+         .hash_one((message, self.source_hash, line, span))
+         .max(1)
+   }
 }
 
 /// `text` parsed as markup under message `message_id`, with the names its
@@ -46,7 +64,11 @@ pub fn prepare(text: &str, message_id: u64) -> Option<Arc<Prepared>> {
    }
    let markup = markup::parse(text);
    let names = markup::names_for(&markup, message_id, live_guild(message_id));
-   Some(Arc::new(Prepared { markup, names }))
+   Some(Arc::new(Prepared {
+      markup,
+      names,
+      source_hash: SPOILER_HASH.hash_one(text),
+   }))
 }
 
 /// `text` prepared for a plugin's dialog, which has no message or server.
@@ -102,21 +124,11 @@ pub fn now() -> i64 {
       .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Spoilers pressed open, by [`spoiler_key`].
+/// Spoilers pressed open, by [`Prepared::spoiler_key`].
 static REVEALED: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
 
 /// Spoilers kept open before all close again, so the set stays bounded.
 const REVEALED_LIMIT: usize = 4096;
-
-/// A nonzero key for the `span`th span of `line` under `message`.
-pub const fn spoiler_key(message: u64, line: usize, span: usize) -> u64 {
-   let mix = message
-      .rotate_left(17)
-      .wrapping_add((line as u64) << 32)
-      .wrapping_add(span as u64)
-      .wrapping_mul(0x9E37_79B9_7F4A_7C15);
-   mix | 1
-}
 
 pub fn revealed(key: u64) -> bool {
    REVEALED
@@ -188,4 +200,22 @@ pub fn palette() -> Palette {
    };
    *cached = Some((Instant::now(), palette));
    palette
+}
+
+#[test]
+fn spoiler_reveals_follow_the_same_text_and_position_across_redraws() {
+   let key = |text: &str, message, line, span| {
+      prepare(text, message)
+         .unwrap()
+         .spoiler_key(message, line, span)
+   };
+   let first = key("||one||", 0, 0, 0);
+   assert_ne!(first, 0);
+   assert_eq!(first, key("||one||", 0, 0, 0));
+   assert_ne!(first, key("||two||", 0, 0, 0));
+   assert_ne!(first, key("||one||", 42, 0, 0));
+   assert_ne!(key("||one||", 42, 0, 0), key("||two||", 42, 0, 0));
+   // A line increment used to alias an ID increment of 2^15.
+   let lines = "||one||\n||two||";
+   assert_ne!(key(lines, 42, 1, 0), key(lines, 42 + (1 << 15), 0, 0));
 }

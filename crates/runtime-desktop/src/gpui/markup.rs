@@ -284,7 +284,7 @@ impl Painter<'_> {
       let marks = span.style;
       let look = line_look.marked(marks, &self.palette);
       let spoiler = marks.has(Marks::SPOILER).then(|| {
-         let key = crate::markup::spoiler_key(self.message, line, n);
+         let key = prepared.spoiler_key(self.message, line, n);
          (key, crate::markup::revealed(key))
       });
       // Hidden spoilers keep their size, in a box of their color.
