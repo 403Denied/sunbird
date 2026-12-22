@@ -113,8 +113,8 @@ struct State {
    /// What the plugins registered and have not taken back.
    kept:     BTreeSet<String>,
    host:     Host,
-   /// Menu rows by the menu they sit in, with their labels.
-   actions:  Vec<(MenuTarget, String, u64)>,
+   /// Menu rows by the menu they sit in, with their labels and registered children.
+   actions:  Vec<(MenuTarget, String, Vec<String>, u64)>,
    /// Buttons on message media, with their labels.
    media:    Vec<(String, u64)>,
    /// The status each scripted Discord request gets, and the body when the
@@ -385,7 +385,7 @@ impl Recorder {
             .iter()
             .rev()
             .find(|(known, ..)| *known == menu)
-            .map(|(_, label, id)| (*id, label.clone()))
+            .map(|(_, label, _, id)| (*id, label.clone()))
       })
    }
 
@@ -396,8 +396,19 @@ impl Recorder {
             .actions
             .iter()
             .filter(|(known, ..)| *known == menu)
-            .map(|(_, label, id)| (*id, label.clone()))
+            .map(|(_, label, _, id)| (*id, label.clone()))
             .collect()
+      })
+   }
+
+   /// The submenu labels registered on action `id`.
+   pub fn action_children(&self, id: u64) -> Vec<String> {
+      self.with(|state| {
+         state
+            .actions
+            .iter()
+            .find(|(.., known)| *known == id)
+            .map_or_default(|(_, _, children, _)| children.clone())
       })
    }
 
@@ -904,9 +915,16 @@ impl Platform for Recorder {
 
       self.keep(format!("action {}", action.id));
       self.with(|state| {
-         state
-            .actions
-            .push((action.target, action.row.label.clone(), action.id));
+         state.actions.push((
+            action.target,
+            action.row.label.clone(),
+            action
+               .children
+               .iter()
+               .map(|choice| choice.label.clone())
+               .collect(),
+            action.id,
+         ));
       });
       Ok(())
    }
@@ -1032,7 +1050,7 @@ impl Platform for Recorder {
    fn action_removed(&self, action: &WasmAction) {
       record(format!("action_removed {action:?}"));
       self.free(&format!("action {}", action.id));
-      self.with(|state| state.actions.retain(|(_, _, id)| *id != action.id));
+      self.with(|state| state.actions.retain(|(.., id)| *id != action.id));
    }
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
