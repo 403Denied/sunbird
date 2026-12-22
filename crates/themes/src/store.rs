@@ -52,6 +52,19 @@ impl ThemeConfig {
       self.settings.get(file).cloned().unwrap_or_default()
    }
 
+   /// `theme` with the quick CSS over it, or either alone.
+   #[must_use]
+   pub fn with_quick_css(&self, theme: Option<ThemeSpec>) -> Option<ThemeSpec> {
+      if self.quick_css.trim().is_empty() {
+         return theme;
+      }
+      let quick = ThemeSpec::parse_css(&self.quick_css);
+      Some(match theme {
+         Some(theme) => theme.merge(&quick),
+         None => quick,
+      })
+   }
+
    /// Sunbird's own settings for `file`.
    #[must_use]
    pub fn look(&self, file: &str) -> LookSettings {
@@ -212,15 +225,9 @@ pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<Theme
          let spec = ThemeSpec::parse_file(file, &raw).ok()?;
          Some(spec.with_picked(config.picked(file)))
       });
-   let quick = (!config.quick_css.trim().is_empty())
-      .then(|| ThemeSpec::parse_css(&config.quick_css));
-   let combined = match (base, quick) {
-      (Some(base), Some(quick)) => base.merge(&quick),
-      (Some(base), None) => base,
-      (None, Some(quick)) => quick,
-      (None, None) => return None,
-   };
-   combined.is_active().then_some(combined)
+   config
+      .with_quick_css(base)
+      .filter(ThemeSpec::is_active)
 }
 
 #[cfg(test)]
