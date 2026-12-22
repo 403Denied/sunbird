@@ -392,12 +392,31 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
 /// Discord keeps them for the session under the locale and media format
 /// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
 /// picker's constructor and `gif_shared` call it, the only client GIF op with
-/// two callers that writes that miss.
+/// two callers that writes that miss. Windows 2.0.101989 has a third caller.
 pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
-   ix.source("client/src/ops/gif_picker.rs")
-      .filter(|func| func.callers().iter().count() == 2 && writes_miss(ix, func))
-      .one("GIF front page cache read")
+   let reads = ix
+      .source("client/src/ops/gif_picker.rs")
+      .filter(|func| writes_miss(ix, func));
+   let legacy = reads
+      .iter()
+      .filter(|func| func.callers().len() == 2)
       .map(|func| func.start)
+      .collect::<Vec<_>>();
+   if !legacy.is_empty() || ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+      return crate::one("GIF front page cache read", &legacy);
+   }
+   let read = reads
+      .filter(|func| func.callers().len() == 3)
+      .one("GIF front page cache read")?;
+   if super::stack_arity(ix, &read).is_some() {
+      return Err("unexpected GIF front page cache arguments".into());
+   }
+   super::abi::Abi::sret(&[super::abi::Arg::Ptr, super::abi::Arg::Ptr]).check(
+      ix,
+      "GIF front page cache read",
+      read.start,
+   )?;
+   Ok(read.start)
 }
 
 fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
@@ -435,9 +454,9 @@ pub struct GifSearch {
 
 /// The picker's searches.
 ///
-/// The constructor reading the front page also runs the change handler, and
-/// the handler and `search` are the only callers of a task builder that loads
-/// the vtable of an async block in the picker's file.
+/// The constructor reading the front page also runs the change handler. It
+/// and `search` share a task builder that loads the vtable of an async block
+/// in the picker's file.
 pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
    let front = gif_front_page(ix)?;
    let blocks = ix
@@ -488,6 +507,12 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
          {
             let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
             found.insert((search, query_changed, spawn.start));
+         } else if ix.isa == (Isa::X86_64 { win64: true })
+            && from.len() == 3
+            && spawns(&spawn)
+            && let Some((search, changed)) = win64_searches(ix, &spawn, &from, &near)
+         {
+            found.insert((search, changed, spawn.start));
          }
       }
    }
@@ -499,4 +524,98 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
          spawn,
       }
    })
+}
+
+/// Windows 2.0.101989 adds another caller of the delayed search. Only the
+/// field change handler runs from the constructor. The category search has
+/// no delay. All three replace the previous task using the same drop glue.
+fn win64_searches(
+   ix: &Index<'_>,
+   spawn: &Func<'_>,
+   from: &[usize],
+   near: &[usize],
+) -> Option<(usize, usize)> {
+   use super::abi::{
+      Abi,
+      Arg,
+   };
+
+   if super::stack_arity(ix, spawn).is_some() {
+      return None;
+   }
+   Abi::sret(&[Arg::Scalar, Arg::Ptr, Arg::Ptr])
+      .check(ix, "GIF search task", spawn.start)
+      .ok()?;
+   let mut sites = Vec::new();
+   let mut replace = None;
+   let cx = ix.isa.arg(2)?;
+   let task_cx = ix.isa.arg(3)?;
+   for &caller in from {
+      let func = ix.function(caller)?;
+      let steps = func.steps();
+      let at = steps.iter().position(|s| s.op == Op::Call(spawn.start))?;
+      let after = &steps[at + 1..];
+      if after.iter().any(|step| step.op == Op::Call(spawn.start)) {
+         return None;
+      }
+      let Op::Call(drop_task) = after.iter().find(|s| flow::calls(s))?.op else {
+         return None;
+      };
+      if replace
+         .replace(drop_task)
+         .is_some_and(|other| other != drop_task)
+      {
+         return None;
+      }
+      let regs = regs_of(ix, &steps[..=at]);
+      let arg = |n| Some(regs[at][usize::from(ix.isa.arg(n)?)]);
+      let (Val::Stack(out), Val::Imm(delay), Val::Stack(text)) = (arg(0)?, arg(1)?, arg(2)?) else {
+         return None;
+      };
+      if out == text {
+         return None;
+      }
+      let mut forwards = false;
+      flow::follow(ix.isa, &steps[..=at], cx, |step, holds| {
+         if step.at == steps[at].at {
+            forwards = holds(task_cx);
+         }
+      });
+      let compatible = forwards && super::stack_arity(ix, &func).is_none();
+      sites.push((delay, near.contains(&caller), compatible, caller));
+   }
+   search_pair(&mut sites)
+}
+
+/// Delay in nanoseconds, constructor callee, compatible context and address.
+/// The extra delayed caller has an unrelated signature and must never be
+/// used to replay a search.
+fn search_pair(sites: &mut [(u64, bool, bool, usize)]) -> Option<(usize, usize)> {
+   sites.sort_unstable();
+   let [
+      (250_000_000, false, ..),
+      (250_000_000, true, true, field),
+      (0xFFFF_FFFF, false, true, category),
+   ] = sites
+   else {
+      return None;
+   };
+   Some((*category, *field))
+}
+
+#[test]
+fn third_gif_search_caller_is_not_the_field() {
+   let sites = [
+      (0xFFFF_FFFF, false, true, 1),
+      (250_000_000, true, true, 2),
+      (250_000_000, false, false, 3),
+   ];
+   let mut arranged = sites;
+   assert_eq!(search_pair(&mut arranged), Some((1, 2)));
+   let mut ambiguous = sites;
+   ambiguous[2].1 = true;
+   assert_eq!(search_pair(&mut ambiguous), None);
+   let mut incompatible = sites;
+   incompatible[0].2 = false;
+   assert_eq!(search_pair(&mut incompatible), None);
 }

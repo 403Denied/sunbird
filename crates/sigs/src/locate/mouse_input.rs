@@ -19,6 +19,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
    },
 };
 
@@ -78,6 +79,12 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
          Some([case(DOWN)?, case(UP)?, case(MOVE)?, case(WHEEL)?])
       })
       .collect::<Vec<_>>();
+   if found.is_empty()
+      && matches!(ix.isa, Isa::X86_64 { win64: true })
+      && let Some(cases) = tagged_cases(ix, &steps, first)
+   {
+      found.push(cases);
+   }
    if found.len() != 1 {
       return Err(format!("{} tables copy the mouse's position", found.len()));
    }
@@ -121,6 +128,49 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
       wheel: event(&wheel, WHEEL)?,
       delta,
    })
+}
+
+/// Windows 2.0.101989 splits the mouse cases across several switches.
+/// Each still copies the position twice, to the window and to the same
+/// field in the local event, then writes that event's tag.
+fn tagged_cases(ix: &Index<'_>, steps: &[Step], first: u32) -> Option<[Case; 4]> {
+   let tagged = |index: usize| {
+      let tag = first.checked_add(u32::try_from(index).ok()?)?;
+      let mut matches = steps.iter().enumerate().filter_map(|(end, step)| {
+         let Op::Store {
+            base,
+            offset,
+            size: 4,
+            value: Value::Imm(value),
+         } = step.op
+         else {
+            return None;
+         };
+         if value != u64::from(tag) {
+            return None;
+         }
+         let head = &steps[end.saturating_sub(CASE)..end];
+         let start = head
+            .iter()
+            .rposition(|s| matches!(s.op, Op::Jump(_) | Op::Branch(_)))
+            .map_or(0, |at| at + 1);
+         let block = &head[start..];
+         let found = case(ix, block, block.first()?.at)?;
+         let position = offset.checked_add(isize::try_from(found.position).ok()?)?;
+         let copied = block.iter().any(|op| {
+            matches!(float(ix, op), Some(Float::Spill { base: dst, offset: at, .. })
+               if dst == base && at == position)
+         });
+         copied.then_some(((base, offset), found))
+      });
+      let found = matches.next()?;
+      matches.next().is_none().then_some(found)
+   };
+   let (slot, down) = tagged(DOWN)?;
+   let (released, up) = tagged(UP)?;
+   let (moving, moved) = tagged(MOVE)?;
+   let (scroll, wheel) = tagged(WHEEL)?;
+   ([released, moving, scroll] == [slot; 3]).then_some([down, up, moved, wheel])
 }
 
 /// The jump tables `steps` read, by address.

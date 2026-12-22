@@ -31,6 +31,8 @@ use crate::{
 };
 
 const START_AS_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as::";
+const PICKER_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as_holding<libdiscord_ops_voice::capture_picker::GoLiveNativeClick>::";
+const TILE_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::go_live::start_as_holding<()>::";
 const STOP_TILE_OP: &[u8] = b"discord_desktop_voice::voice::op_runner::run<discord_desktop_voice::voice::op_runner::account_op_then<discord_desktop_voice::voice::watch_and_leave::op_offering_feedback<discord_desktop_voice::voice::watch_and_leave::stream_op_with_feedback<discord_desktop_voice::voice::watch_and_leave::stop_stream_tile::";
 /// The largest wrapper that opens the window on its default tab, 62 bytes on
 /// Windows 101321.
@@ -40,44 +42,87 @@ const OPENER: usize = 80;
 pub struct StreamControls {
    /// `go_live::open(window: &mut Window, cx: &mut App)`, which fills the
    /// state the start reads.
-   pub open:  usize,
-   /// Newer builds register the opener as an action with an unused first argument.
-   pub action: bool,
-   /// `go_live::start(source, preset, window, cx)`.
-   pub start: usize,
+   pub open:          usize,
+   /// Newer builds register the opener as an action with an unused first
+   /// argument.
+   pub action:        bool,
+   /// `go_live::start(source, preset, window, cx)`, when available outside
+   /// the native picker.
+   pub start:         usize,
+   /// This build also has a separate native capture picker.
+   pub native_picker: bool,
    /// `stop_stream_tile(key: String, cx: &mut App)`.
-   pub stop:  usize,
+   pub stop:          usize,
 }
 
 pub fn controls(ix: &Index<'_>) -> Found<StreamControls> {
    let (open, action) = open_entry(ix)?;
-   let found = StreamControls {
+   let stop = walk(ix, STOP_TILE_OP)?;
+   let opener = if action {
+      Abi::plain(&[Ptr, Ptr, Ptr])
+   } else {
+      Abi::plain(&[Ptr, Ptr])
+   };
+   opener.check(ix, "go live open", open)?;
+   Abi::plain(&[Ptr, Ptr]).check(ix, "stop stream tile", stop.start)?;
+   let (start, native_picker) = start_control(ix, open, &stop)?;
+   Abi::plain(&[Ptr, Scalar, Scalar, Ptr, Ptr]).check(ix, "go live start", start)?;
+   Ok(StreamControls {
       open,
       action,
-      start: start_entry(ix)?,
-      stop:  walk(ix, STOP_TILE_OP)?.start,
-   };
-   Abi::plain(&[Ptr, Ptr]).check(ix, "go live open", found.open)?;
-   Abi::plain(&[Ptr, Scalar, Scalar, Ptr, Ptr]).check(ix, "go live start", found.start)?;
-   Abi::plain(&[Ptr, Ptr]).check(ix, "stop stream tile", found.stop)?;
-   Ok(found)
+      start,
+      native_picker,
+      stop: stop.start,
+   })
+}
+
+fn start_control(ix: &Index<'_>, open: usize, stop: &Func<'_>) -> Found<(usize, bool)> {
+   let picker = ix.literal(PICKER_OP);
+   if picker.is_empty() {
+      return Ok((start_entry(ix)?, false));
+   }
+   // 101989 holds a native click through the picker path. Only the
+   // separate source tile accepts a String and the optional preset.
+   picker.one("native Go Live picker")?;
+   if crate::locate::stack_arity(ix, &ix.func(open)?).is_some()
+      || crate::locate::stack_arity(ix, stop).is_some()
+   {
+      return Err("unexpected Go Live opener or stop argument count".into());
+   }
+   let tile = walk(ix, TILE_OP)?;
+   if tile.callers().len() < 2
+      || !takes_tile(ix, &tile)
+      || crate::locate::stack_arity(ix, &tile) != Some(5)
+   {
+      return Err("unexpected Go Live source tile arguments".into());
+   }
+   Ok((tile.start, true))
 }
 
 /// 101652 inlines the three-argument tile wrapper. Its callee on all three
-/// pins saves Window, both optional preset words and the source, then loads App.
+/// pins saves Window, both optional preset words and the source, then loads
+/// App.
 fn start_entry(ix: &Index<'_>) -> Found<usize> {
-   let [Some(source), Some(preset), Some(value), Some(window)] = [0, 1, 2, 3].map(|n| ix.isa.arg(n)) else {
-      return Err("Go Live requires four argument registers".into());
+   let tiles = walk(ix, START_AS_OP)?
+      .callers()
+      .filter(|f| takes_tile(ix, f));
+   Ok(tiles.one("Go Live source tiles")?.start)
+}
+
+fn takes_tile(ix: &Index<'_>, tile: &Func<'_>) -> bool {
+   let [Some(source), Some(preset), Some(value), Some(window)] =
+      [0, 1, 2, 3].map(|n| ix.isa.arg(n))
+   else {
+      return false;
    };
-   let tiles = walk(ix, START_AS_OP)?.callers().filter(|f| {
-      f.head(20).windows(5).any(|steps| matches!(
+   tile.head(20).windows(5).any(|steps| {
+      matches!(
          [steps[0].op, steps[1].op, steps[2].op, steps[3].op, steps[4].op],
          [Op::Move { src: a, .. }, Op::Move { src: b, .. }, Op::Move { src: c, .. },
           Op::Store { value: Value::Reg(d), size: 8, .. }, Op::Load { size: 8, .. }]
             if [a, b, c, d] == [window, value, preset, source]
-      ))
-   });
-   Ok(tiles.one("Go Live source tiles")?.start)
+      )
+   })
 }
 
 /// The default tab's opener: a small wrapper, called directly, around the
@@ -222,4 +267,49 @@ fn takes_sound(ix: &Index<'_>, start: &Func<'_>) -> Found<()> {
       return Err(format!("{start:?} reads its sound flag as {sizes:?} bytes"));
    }
    Ok(())
+}
+
+#[test]
+fn native_picker_requires_a_separate_verified_tile() {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::Segment;
+
+   use crate::index::{
+      Isa,
+      test_image::{
+         BASE,
+         macho,
+      },
+   };
+
+   let check = |label: &'static [u8], stop_slot, tile: &'static [u8], app_slot| {
+      let code = vec![
+         0xC3, // opener
+         0x48, 0x8B, 0x44, 0x24, stop_slot, 0xC3, 0x48, 0x8D, 0x0D, 0xF2, 0, 0, 0,
+         0xC3, // task loads the picker label
+         0xE8, 7, 0, 0, 0, 0xC3, // two tile callers
+         0xE8, 1, 0, 0, 0, 0xC3, 0x4D, 0x89, 0xCD, // save window
+         0x44, 0x89, 0xC6, 0x41, 0x89, 0xD6, // both preset words
+         0x48, 0x89, 0x4C, 0x24, 8, // save source
+         0x48, 0x8B, 0x5C, 0x24, app_slot, // load App
+         0x48, 0x8D, 0x0D, 0xCB, 3, 0, 0, 0xC3, // tile label at BASE + 0x400
+      ];
+      let mut image = macho(code, &[1, 1, 6, 8, 6, 6]);
+      for (addr, bytes) in [(BASE + 0x100, label), (BASE + 0x400, tile)] {
+         image.segments.push(Segment {
+            addr,
+            bytes: Cow::Borrowed(bytes),
+            executable: false,
+            writable: false,
+         });
+      }
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      start_control(&ix, BASE, &ix.func(BASE + 1).unwrap())
+   };
+   assert_eq!(check(PICKER_OP, 8, TILE_OP, 40), Ok((BASE + 27, true)));
+   assert!(check(PICKER_OP, 8, b"another task", 40).is_err());
+   assert!(check(PICKER_OP, 8, TILE_OP, 48).is_err());
+   assert!(check(PICKER_OP, 40, TILE_OP, 40).is_err());
+   assert!(check(b"another task", 8, TILE_OP, 40).is_err());
 }
