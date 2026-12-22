@@ -305,7 +305,10 @@ pub(super) fn accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
             size:   used.memory_size().size(),
             write:  matches!(
                used.access(),
-               OpAccess::Write | OpAccess::ReadWrite | OpAccess::CondWrite
+               OpAccess::Write
+                  | OpAccess::ReadWrite
+                  | OpAccess::CondWrite
+                  | OpAccess::ReadCondWrite
             ),
          }
       })

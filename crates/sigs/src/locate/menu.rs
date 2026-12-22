@@ -1328,6 +1328,132 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
    only(behind, "the menu rows step")
 }
 
+/// On Windows 2.0.101989 the user menu's named builder returns a list of
+/// row kinds. Its caller passes the same user id through and both its short
+/// and full menus end in the same conversion from `Vec<MenuItem>`.
+#[cfg(desktop_locators)]
+fn wrapped_user_menu(ix: &Index<'_>, kinds: usize, item_size: usize) -> Found<TargetMenu> {
+   let parent = ix.func(kinds)?.callers().one("the user menu wrapper")?;
+   crate::locate::hookable(ix, parent.start)?;
+   crate::locate::passes_on(ix, &parent)?;
+   Abi::sret(&[Scalar]).check(ix, "user menu wrapper", parent.start)?;
+   let id = ix.isa.slot_arg(0).ok_or("no user id argument")?;
+   let out = ix.isa.sret();
+   let steps = parent.flat_steps();
+   let mut forwarded = Vec::new();
+   flow::follow(ix.isa, &steps, id, |step, holds| {
+      if step.op == Op::Call(kinds) && holds(id) {
+         forwarded.push(step.at);
+      }
+   });
+   let call = only(forwarded, "the forwarded user menu id")?;
+   let mut finish = Vec::new();
+   flow::follow(ix.isa, &steps, out, |step, holds| {
+      if let Op::Call(target) = step.op
+         && holds(out)
+      {
+         finish.push((step.at, target));
+      }
+   });
+   let [(before, rows), (after, other)] = finish[..] else {
+      return Err("expected two user menu return paths".to_owned());
+   };
+   if before >= call || after <= call || rows != other {
+      return Err("user menu return paths disagree".to_owned());
+   }
+   let func = ix.func(rows)?;
+   crate::locate::hookable(ix, rows)?;
+   crate::locate::passes_on(ix, &func)?;
+   Abi::sret(&[Ptr]).check(ix, "user menu rows", rows)?;
+   if !consumes_menu_items(ix, &func.head(MENU_HEAD), item_size) {
+      return Err("user menu does not consume the message menu's item type".to_owned());
+   }
+   Ok(TargetMenu {
+      build: parent.start,
+      rows,
+      id_arg: 0,
+      items: None,
+   })
+}
+
+/// The new rows step spills the vector argument, then reads its capacity,
+/// pointer and `len * size_of::<MenuItem>()` when building an owned iterator.
+#[cfg(desktop_locators)]
+fn consumes_menu_items(ix: &Index<'_>, steps: &[Step], item_size: usize) -> bool {
+   let Some(vec) = ix.isa.slot_arg(0) else {
+      return false;
+   };
+   let mut cap = false;
+   let mut ptr = false;
+   let mut stride = false;
+   let mut stores = false;
+   flow::follow(ix.isa, steps, vec, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && holds(base)
+      {
+         cap |= offset == 0;
+         ptr |= offset == 8;
+      }
+      stores |= super::selectable::accesses(ix, step)
+         .iter()
+         .any(|a| a.write && holds(a.base));
+      if matches!(
+         step.native,
+         crate::index::Native::X86(iced_x86::Mnemonic::Imul)
+      ) && let Some(insn) = crate::locate::rows::decode(ix, step)
+         && insn.op_count() == 3
+         && insn.op1_kind() == iced_x86::OpKind::Memory
+         && let Some((base, 0x10, 8)) = crate::locate::memory_operand(&insn)
+         && holds(base)
+         && insn.try_immediate(2).ok() == Some(item_size as u64)
+      {
+         stride = true;
+      }
+   });
+   cap && ptr && stride && !stores
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn user_rows_require_the_menu_vector_and_its_item_stride() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      Isa,
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   let matches = |len, stride, change: &[u8]| {
+      let isa = Isa::X86_64 { win64: true };
+      let mut code = vec![
+         0x48, 0x89, 0x55, 0, // spill the vector
+         0x31, 0xD2, 0x48, 0x8B, 0x55, 0, // clear and reload it
+         0x48, 0x8B, 0x02, // capacity
+         0x4C, 0x69, 0x42, len, 0x20, 2, 0, 0, // length times 0x220
+         0x4C, 0x8B, 0x4A, 8, // pointer
+      ];
+      code.extend_from_slice(change);
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      let ix = Index::new(&image, isa);
+      consumes_menu_items(&ix, &op::decode(&image, isa, BASE, end), stride)
+   };
+   assert!(matches(16, 0x220, &[]));
+   assert!(!matches(8, 0x220, &[]));
+   assert!(!matches(16, 0x228, &[]));
+   assert!(!matches(16, 0x220, &[0x48, 0x89, 0x42, 0x10]));
+   assert!(!matches(16, 0x220, &[0x48, 0x83, 0x42, 0x10, 1]));
+}
+
 /// The menus on a person, a channel and a server.
 ///
 /// One builder covers every place a person is right clicked (the member list,
@@ -1353,7 +1479,17 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
                items: None,
             })
          },
-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
+         Err(err) => {
+            item_menu(ix, build)
+               .or_else(|other| {
+                  if what == "user" && matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+                     wrapped_user_menu(ix, build, item_size)
+                  } else {
+                     Err(other)
+                  }
+               })
+               .map_err(|other| format!("{what} menu: {err}; {other}"))
+         },
       }
    };
    let guild = menu("server", &[

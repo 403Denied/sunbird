@@ -28,6 +28,7 @@ use crate::{
       ARG,
       arg_offset,
       framed_steps,
+      profiles::unthunk,
       regs_of,
       rows::x86_frame,
       seeded_steps,
@@ -578,11 +579,19 @@ pub struct VoiceName {
    pub user:   isize,
 }
 
+const VOICE_NAME: &[u8] = b"voice-user-name-leaf";
+
 /// [`VoiceName`], from the row's call that hands the person and the color on
 /// and the call before it that takes the color's address.
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
-   const NAME: &[u8] = b"voice-user-name-leaf";
-   let row = ix.literal(NAME).one("the voice user row")?;
+   // More than one view can use this element ID. Require a single row
+   // with the matching user, server and name color layout.
+   crate::locate::one_decoded("the voice user row", ix.literal(VOICE_NAME), |row| {
+      voice_row(ix, row)
+   })
+}
+
+fn voice_row(ix: &Index<'_>, row: Func<'_>) -> Found<VoiceName> {
    let steps = row.flat_steps();
    let frame = frame_reg(ix);
    let user = steps
@@ -592,7 +601,7 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          let Op::Addr { reg, target } = step.op else {
             return None;
          };
-         (ix.image.read(target, NAME.len()) == Some(NAME))
+         (ix.image.read(target, VOICE_NAME.len()) == Some(VOICE_NAME))
             .then(|| id_number(&steps, at, reg, frame))
             .flatten()
       })
@@ -773,10 +782,13 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       return Err("the reactor's name is made in fewer calls".to_owned());
    };
 
+   // On Win64 101989 the reactor calls a jump thunk and the voter calls
+   // the text builder directly. Keep the call sites in the rows themselves.
+   let text = unthunk(ix, text);
+   let name = |pair: &[(usize, usize)]| pair[1].1 == line && unthunk(ix, pair[0].1) == text;
    let voter = ix
-      .func(text)?
-      .callers()
-      .and(&ix.source("poll_voters.rs"))
+      .source("poll_voters.rs")
+      .filter(|row| row.calls_at().windows(2).any(name))
       .one("the poll voter row")?;
    let second = ix.isa.arg(1).ok_or("no second argument register")?;
    let calls = voter.calls();
@@ -805,7 +817,7 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       let site = only(
          made
             .windows(2)
-            .filter(|p| p[0].1 == text && p[1].1 == line)
+            .filter(|pair| name(pair))
             .map(|p| p[1].0)
             .collect(),
          "dialog name",

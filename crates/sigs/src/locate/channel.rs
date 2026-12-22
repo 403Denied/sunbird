@@ -617,6 +617,8 @@ pub struct ChannelToolbar {
    /// `button(out, id, id_len, icon: u16, tooltip: &mut SharedString,
    /// selected, _, cx) -> out`, the toolbar icon button builder.
    pub button:       usize,
+   /// Windows 2.0.101989 passes the app immediately after the selected flag.
+   pub short_button: bool,
    /// `append(out, &mut toolbar, &mut button) -> out`, which pushes the button
    /// into the toolbar in place and then moves the toolbar to `out`.
    pub append:       usize,
@@ -636,7 +638,21 @@ pub struct ChannelToolbar {
 /// takes the id, sets its click handler, and appends it to the toolbar it
 /// returns with the last call before its first return past the build.
 pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
-   let (load, members_id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      let (load, id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
+      return toolbar_at(ix, load, id);
+   }
+   // Windows 2.0.101989 reuses the member list id in other views.
+   let loads = ix
+      .text(TOOLBAR_MEMBERS_ID)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1));
+   super::one_decoded("members toolbar", loads, |(load, id)| {
+      toolbar_at(ix, load, id)
+   })
+}
+
+fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelToolbar> {
    let toolbar = ix
       .function(load)
       .ok_or_else(|| format!("the members button id load at {load:#x} is in no function"))?;
@@ -726,13 +742,45 @@ pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
           scratch buffers"
       ));
    }
+   let short_button = short_toolbar_button(ix, button)?;
    Ok(ChannelToolbar {
       button,
+      short_button,
       append,
       members_id,
       button_size,
       toolbar_size,
       on_click,
+   })
+}
+
+/// Distinguish the Windows builders by their complete trailing argument layout.
+fn short_toolbar_button(ix: &Index<'_>, button: usize) -> Found<bool> {
+   Ok(if ix.isa == (Isa::X86_64 { win64: true }) {
+      let func = ix.func(button)?;
+      match super::stack_arity(ix, &func) {
+         Some(8) => false,
+         Some(7) => {
+            let mut sizes = [0; 3];
+            flow::walk(ix.isa, &super::framed_steps(&func), |_, step, vals| {
+               if let Op::Load {
+                  base, offset, size, ..
+               } = step.op
+                  && let Val::Stack(at) = vals[usize::from(base)]
+                  && let Some(arg @ 4..=6) = super::stack_arg(ix, at + offset)
+               {
+                  sizes[arg - 4] = sizes[arg - 4].max(size);
+               }
+            });
+            if sizes != [8, 1, 8] {
+               return Err("unrecognized toolbar button arguments".into());
+            }
+            true
+         },
+         _ => return Err("unknown toolbar button signature".into()),
+      }
+   } else {
+      false
    })
 }
 

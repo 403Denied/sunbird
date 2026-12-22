@@ -50,6 +50,16 @@ type ButtonFn = unsafe extern "C" fn(
    u8,
    *mut c_void,
 ) -> *mut u8;
+/// The Windows builder that omits the flag between selected and app.
+type ShortButtonFn = unsafe extern "C" fn(
+   *mut u8,
+   *const u8,
+   usize,
+   u32,
+   *mut SharedString,
+   u8,
+   *mut c_void,
+) -> *mut u8;
 /// `append(out, &mut toolbar, &mut button) -> out`.
 type AppendFn = unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> *mut u8;
 
@@ -65,6 +75,7 @@ pub struct HeaderButton {
 }
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
+static SHORT_BUTTON: OnceLock<ShortButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
@@ -102,17 +113,28 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    MEMBERS_ID.store(found.members_id, Ordering::Release);
    ON_CLICK.store(found.on_click, Ordering::Release);
    TOOLBAR_SIZE.store(found.toolbar_size, Ordering::Release);
-   let hooked = hook(
-      image,
-      &BUTTON,
-      found.button,
-      button_detour as *const () as usize,
-   ) && hook(
-      image,
-      &APPEND,
-      found.append,
-      append_detour as *const () as usize,
-   );
+   let built = if found.short_button {
+      hook(
+         image,
+         &SHORT_BUTTON,
+         found.button,
+         short_button_detour as *const () as usize,
+      )
+   } else {
+      hook(
+         image,
+         &BUTTON,
+         found.button,
+         button_detour as *const () as usize,
+      )
+   };
+   let hooked = built
+      && hook(
+         image,
+         &APPEND,
+         found.append,
+         append_detour as *const () as usize,
+      );
    READY.store(hooked, Ordering::Release);
 }
 
@@ -196,6 +218,22 @@ unsafe extern "C" fn button_detour(
    unsafe { button(out, id, id_len, icon, tooltip, selected, flag, cx) }
 }
 
+unsafe extern "C" fn short_button_detour(
+   out: *mut u8,
+   id: *const u8,
+   id_len: usize,
+   icon: u32,
+   tooltip: *mut SharedString,
+   selected: u8,
+   cx: *mut c_void,
+) -> *mut u8 {
+   if id as usize == MEMBERS_ID.load(Ordering::Acquire) {
+      APP.set(cx as usize);
+   }
+   // SAFETY: forward the shorter builder's own arguments.
+   unsafe { SHORT_BUTTON.wait()(out, id, id_len, icon, tooltip, selected, cx) }
+}
+
 unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
    let append = *APPEND.wait();
    // SAFETY: forwards the append's own arguments.
@@ -221,7 +259,7 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
 /// which `append` pushes into in place before moving it to a separate return
 /// slot.
 fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
-   let (Some(build), Some(append)) = (BUTTON.get(), APPEND.get()) else {
+   let Some(append) = APPEND.get() else {
       return;
    };
    let on_click = ON_CLICK.load(Ordering::Acquire);
@@ -232,16 +270,16 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    // shapes; it moves `tooltip` into the button and writes at most the
    // decoded button size, which fits `raw`.
    unsafe {
-      build(
-         raw.as_mut_ptr(),
-         button.element.as_ptr(),
-         button.element.len(),
-         u32::from(button.icon),
-         &raw mut tooltip,
-         0,
-         0,
-         cx,
-      );
+      let id = button.element.as_ptr();
+      let len = button.element.len();
+      let icon = u32::from(button.icon);
+      if let Some(build) = SHORT_BUTTON.get() {
+         build(raw.as_mut_ptr(), id, len, icon, &raw mut tooltip, 0, cx);
+      } else if let Some(build) = BUTTON.get() {
+         build(raw.as_mut_ptr(), id, len, icon, &raw mut tooltip, 0, 0, cx);
+      } else {
+         return;
+      }
    }
    // `tooltip` now belongs to the button, which has no Drop of ours to run.
    // SAFETY: `on_click` is inside the decoded button, which `raw` holds.

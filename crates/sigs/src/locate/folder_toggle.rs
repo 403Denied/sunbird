@@ -4,8 +4,8 @@
 //! Discord keeps the open folders in a device preference, not in the
 //! account's settings, and `Rail` keeps a copy it reloads after each change.
 //! A click on a folder flips it through a setter that also reports the click
-//! to analytics. The arrow keys set it through a sibling that does not, which
-//! is the one taken here.
+//! to analytics. The arrow keys set it without reporting a click, either
+//! through a sibling or through the click's first callee.
 
 use std::collections::{
    BTreeSet,
@@ -30,6 +30,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -85,8 +86,8 @@ pub struct Selected {
 /// The listener asks `contains(&rail.open, &id)`, then calls `client(cx)`,
 /// gets the store from it, calls the click's setter and `reload(rail, cx)`,
 /// and tail calls `cx.notify()`. `reload` opens with the same `client` call and
-/// store. The arrow keys' setter is the one sibling of the click's that calls
-/// all the click's callees but one, the analytics report.
+/// store. The arrow keys call the same setter directly on recent Windows
+/// builds, or a sibling without the analytics report on earlier ones.
 pub fn folder_toggle(ix: &Index<'_>) -> Found<FolderToggle> {
    let folders = rail::folders(ix)?;
    let (Some(set), Some(rail_reg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
@@ -100,10 +101,13 @@ pub fn folder_toggle(ix: &Index<'_>) -> Found<FolderToggle> {
       .filter_map(|func| click(ix, func, &folders, set, rail_reg))
       .collect::<Vec<_>>();
    let (client, flip, reload) = only(clicks, "the folder click")?;
+   let store = store(ix, reload, client)?;
+   let set_open =
+      direct_setter(ix, client, store, flip, reload).map_or_else(|| sibling(ix, flip), Ok)?;
    Ok(FolderToggle {
       client,
-      store: store(ix, reload, client)?,
-      set_open: sibling(ix, flip)?,
+      store,
+      set_open,
       reload,
    })
 }
@@ -165,6 +169,78 @@ fn store(ix: &Index<'_>, reload: usize, client: usize) -> Found<Store> {
    Err(format!(
       "the folder reload {reload:#x} takes nothing from {client:#x}'s return"
    ))
+}
+
+/// On Windows 2.0.101989, the click inverts the open bit, calls the setter,
+/// then reports the click. Both arrow keys call the setter directly between
+/// the very same store lookup and reload.
+fn direct_setter(
+   ix: &Index<'_>,
+   client: usize,
+   store: Store,
+   flip: usize,
+   reload: usize,
+) -> Option<usize> {
+   let (Isa::X86_64 { win64: true }, Store::Call(store)) = (ix.isa, store) else {
+      return None;
+   };
+   let click = ix.func(flip).ok()?;
+   let [setter, report] = *click.calls().as_slice() else {
+      return None;
+   };
+   let target = ix.func(setter).ok()?;
+   if setter == report || super::stack_arity(ix, &target).is_some() {
+      return None;
+   }
+   target
+      .callers()
+      .iter()
+      .filter(|caller| caller.start != flip)
+      .any(|caller| {
+         let ops = caller
+            .steps()
+            .into_iter()
+            .filter(|step| !matches!(step.native, Native::X86(Mnemonic::Nop)))
+            .map(|step| step.op)
+            .collect::<Vec<_>>();
+         arrow_keys(&ops, [client, store, setter, reload])
+      })
+      .then_some(setter)
+}
+
+/// Check both values of the third argument in the same key handler. Win64
+/// passes the store in RCX from RAX, the folder ID in RDX and the bit in R8.
+fn arrow_keys(ops: &[Op], calls: [usize; 4]) -> bool {
+   let [client, store, setter, reload] = calls.map(Op::Call);
+   let returned = Op::Move { dst: 1, src: 0 };
+   let mut seen = [false; 2];
+   for w in ops.windows(10) {
+      if w[0] == client
+         && w[1] == returned
+         && w[2] == store
+         && w[3] == returned
+         && matches!(w[4], Op::Move { dst: 2, .. })
+         && let Op::Imm {
+            reg: 8,
+            value: bit @ 0..=1,
+         } = w[5]
+         && w[6] == setter
+         && matches!(w[7], Op::Load {
+            reg: 1,
+            size: 8,
+            ..
+         })
+         && matches!(w[8], Op::Load {
+            reg: 2,
+            size: 8,
+            ..
+         })
+         && w[9] == reload
+      {
+         seen[usize::from(bit == 1)] = true;
+      }
+   }
+   seen == [true; 2]
 }
 
 /// The function that calls every one of `flip`'s callees but one.
@@ -306,5 +382,50 @@ fn base_of(ix: &Index<'_>, step: &Step) -> Option<Reg> {
             _ => None,
          }
       },
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      Op,
+      arrow_keys,
+   };
+
+   #[test]
+   fn both_arrows_must_use_the_same_store_setter_and_reload() {
+      let calls = [1, 2, 3, 4];
+      let key = |value| {
+         [
+            Op::Call(1),
+            Op::Move { dst: 1, src: 0 },
+            Op::Call(2),
+            Op::Move { dst: 1, src: 0 },
+            Op::Move { dst: 2, src: 6 },
+            Op::Imm { reg: 8, value },
+            Op::Call(3),
+            Op::Load {
+               reg:    1,
+               base:   5,
+               offset: 8,
+               size:   8,
+            },
+            Op::Load {
+               reg:    2,
+               base:   5,
+               offset: 16,
+               size:   8,
+            },
+            Op::Call(4),
+         ]
+      };
+      let pair = [key(1), key(0)].concat();
+      assert!(arrow_keys(&pair, calls));
+      assert!(!arrow_keys(&[key(1), key(1)].concat(), calls));
+      for at in [2, 3, 4, 5, 6, 9] {
+         let mut changed = pair.clone();
+         changed[at] = Op::Other;
+         assert!(!arrow_keys(&changed, calls));
+      }
    }
 }

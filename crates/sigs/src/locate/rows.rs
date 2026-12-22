@@ -848,7 +848,13 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
       let (base, frame) = x86_frame(win64);
       let at = code.steps.iter().position(|step| status.contains(&step.at));
       let (some, user) = at
-         .and_then(|at| option_user(&code.steps, at, base))
+         .and_then(|at| {
+            option_user(&code.steps, at, base).or_else(|| {
+               (win64 && at < call)
+                  .then(|| saved_option_user(ix, &code.steps[..call], at, base))
+                  .flatten()
+            })
+         })
          .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
       let window = isa.slot_arg(2)
          .filter(|_| super::gpui::context_app_accessor(ix, &row).is_some())
@@ -891,6 +897,98 @@ fn is_child(ix: &Index<'_>, target: usize) -> bool {
          };
          child.size() / 4 <= 64 && keeps(0) && keeps(8)
       })
+}
+
+/// Windows 2.0.101989 loads the tag and id together but saves the tag later.
+/// The status reads the id, then the row reloads the saved tag. Require the
+/// matching pair from the same props and no reuse before the name is drawn.
+fn saved_option_user(
+   ix: &Index<'_>,
+   steps: &[Step],
+   anchor: usize,
+   base: Reg,
+) -> Option<(usize, usize)> {
+   let mut pairs = Vec::new();
+   for (at, triple) in steps.windows(3).enumerate() {
+      let (Some((tag, owner, 0)), Some((id, from, 8)), Some((src, frame, user))) =
+         (load(&triple[0]), load(&triple[1]), store(&triple[2]))
+      else {
+         continue;
+      };
+      if at + 2 >= anchor
+         || owner != from
+         || tag == id
+         || src != id
+         || frame != base
+         || !steps[anchor..]
+            .iter()
+            .take(8)
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == user))
+      {
+         continue;
+      }
+      let mut saved = Vec::new();
+      flow::follow(ix.isa, &steps[at + 1..], tag, |s, holds| {
+         if let Some((reg, b, offset)) = store(s)
+            && holds(reg)
+            && b == base
+         {
+            saved.push((s.at, offset));
+         }
+      });
+      if let [(site, some)] = saved[..]
+         && site < steps[anchor].at
+         && some != user
+         && some > 0
+         && user > 0
+         && some % 8 == 0
+         && user % 8 == 0
+         && steps[anchor..]
+            .iter()
+            .any(|s| matches!(load(s), Some((_, b, p)) if b == base && p == some))
+         && !steps[at + 3..].iter().any(|s| {
+            super::selectable::accesses(ix, s).iter().any(|a| {
+               let end = a.offset.saturating_add_unsigned(a.size);
+               let overlaps = |slot| a.offset < slot + 8 && end > slot;
+               a.write && a.base == base && (overlaps(user) || (s.at > site && overlaps(some)))
+            })
+         })
+      {
+         pairs.push((usize::try_from(some).ok()?, usize::try_from(user).ok()?));
+      }
+   }
+   crate::one("DM row tag and id", &pairs).ok()
+}
+
+#[test]
+fn saved_recipient_requires_both_words_intact() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   let saved = |tail: &[u8]| {
+      let mut code = vec![
+         0x48, 0x8B, 0x01, 0x48, 0x8B, 0x51, 8, // tag, id
+         0x48, 0x89, 0x55, 32, 0x48, 0x89, 0x45, 16, // save id, tag
+         0x48, 0x8B, 0x55, 32, 0x48, 0x8B, 0x45, 16, // reload both
+      ];
+      code.extend_from_slice(tail);
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      let isa = Isa::X86_64 { win64: true };
+      let ix = Index::new(&image, isa);
+      saved_option_user(&ix, &op::decode(&image, isa, BASE, end), 4, 5)
+   };
+   assert_eq!(saved(&[0x89, 0x45, 24]), Some((16, 32)));
+   assert_eq!(saved(&[0x89, 0x45, 32]), None);
+   assert_eq!(saved(&[0xC6, 0x45, 23, 0]), None);
+   assert_eq!(saved(&[0x89, 0x45, 30]), None);
 }
 
 /// The frame slots after the `dm-status` load at `anchor`: the row copies the
