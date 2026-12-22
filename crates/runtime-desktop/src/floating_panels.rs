@@ -105,6 +105,36 @@ struct Drag {
    panel: u64,
    grab:  (f32, f32),
    from:  (f32, f32),
+   moved: bool,
+}
+
+impl Drag {
+   /// A press alone must not replace the requested corner with the one a
+   /// narrow window draws. Once moved, a drag can return to its starting point.
+   fn target(&mut self, at: (f32, f32)) -> Option<(f32, f32)> {
+      if !self.moved && at == self.grab {
+         return None;
+      }
+      self.moved = true;
+      Some((
+         self.from.0 + (at.0 - self.grab.0),
+         self.from.1 + (at.1 - self.grab.1),
+      ))
+   }
+}
+
+#[test]
+fn a_press_alone_keeps_the_requested_panel_corner() {
+   let mut drag = Drag {
+      panel: 1,
+      grab:  (640.4, 185.6),
+      from:  (600.0, 160.0),
+      moved: false,
+   };
+   assert_eq!(drag.target(drag.grab), None);
+   assert!(!drag.moved);
+   assert_eq!(drag.target((620.4, 185.6)), Some((580.0, 160.0)));
+   assert_eq!(drag.target(drag.grab), Some(drag.from));
 }
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
@@ -446,7 +476,7 @@ fn body_width(panel: &Drawn) -> crate::modal::BodyWidth {
 /// the frame asks for the next one.
 fn step_drag() -> bool {
    let mut drag = drag();
-   let Some(live) = drag.as_ref() else {
+   let Some(live) = drag.as_mut() else {
       return false;
    };
    // A released button ends the drag, and so does a pointer that answers
@@ -455,11 +485,15 @@ fn step_drag() -> bool {
    let pointer = phoenix_ui_desktop::pointer();
    let held = pointer.is_some_and(|at| at.primary_down);
    let (panel, from) = (live.panel, live.from);
-   let to = pointer.map(|at| (from.0 + at.x - live.grab.0, from.1 + at.y - live.grab.1));
+   let to = pointer.and_then(|at| live.target((at.x, at.y)));
+   let moved = live.moved;
    if !held {
       *drag = None;
    }
    drop(drag);
+   if !moved {
+      return held;
+   }
    let mut panels = panels();
    let Some(found) = panels.iter_mut().find(|found| found.id == panel) else {
       // The panel closed under the drag.
@@ -529,17 +563,14 @@ fn begin_drag(panel: u64) {
    };
    // A drag starts from the drawn corner, which a narrow window pulled
    // inwards, or the pointer would move without the panel at first.
-   let mut held = panels();
-   let Some(found) = held.iter_mut().find(|found| found.id == panel) else {
+   let Some(from) = read_panel(panel, |found| clamp(found.at, found)) else {
       return;
    };
-   found.at = clamp(found.at, found);
-   let from = found.at;
-   drop(held);
    *drag() = Some(Drag {
       panel,
       grab: (pointer.x, pointer.y),
       from,
+      moved: false,
    });
    // Nothing else repaints while the pointer is over our overlay.
    crate::modal::refresh_overlays();
