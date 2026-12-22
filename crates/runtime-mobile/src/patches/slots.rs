@@ -733,6 +733,53 @@ mod tests {
    }
 
    #[test]
+   fn a_channel_menu_opened_again_before_an_answer_asks_again() {
+      for target in [Target::ChannelAction, Target::ChannelActionTop] {
+         let id = ContributionId::next();
+         let place = Place::Channel("5".to_owned());
+         let mut patches = Patches::default();
+         patches.contributions.push(Contribution {
+            id,
+            plugin: "plugin".to_owned(),
+            target,
+            label: "Row".to_owned(),
+            icon: None,
+            tint: None,
+            danger: false,
+            priority: 0,
+            conditional: true,
+         });
+         patches.seen.menu_on = Some(place.clone());
+         // sheet > scroll > view > column > [header, groups > [group > [row]]]
+         for sheet in [10, 20] {
+            let mut ops = (0..8)
+               .map(|node| {
+                  Op::Create {
+                     id:    sheet + node,
+                     kind:  ViewKind::View,
+                     props: Vec::new(),
+                  }
+               })
+               .collect::<Vec<_>>();
+            for (node, kids) in [(0, 1..2), (1, 2..3), (2, 3..4), (3, 4..6), (5, 6..7), (6, 7..8)] {
+               ops.push(Op::Children {
+                  id:  sheet + node,
+                  ids: kids.map(|kid| sheet + kid).collect(),
+               });
+            }
+            patches.mirror.apply(&ops, true);
+         }
+
+         assert!(patches.place(target, 10, &mut Vec::new()).is_some());
+         assert_eq!(asked(id, &place), 1, "the first opening is asked");
+         assert!(patches.place(target, 20, &mut Vec::new()).is_some());
+         assert_eq!(asked(id, &place), 0, "an answer is on its way");
+         patches.evaluated(id, place.clone(), Outcome::Shown(false));
+         assert_eq!(asked(id, &place), 1, "the second opening is asked");
+      }
+   }
+
+   #[test]
    fn an_answer_for_a_row_that_left_asks_nothing() {
       let id = ContributionId::next();
       let mut patches = Patches::default();

@@ -283,7 +283,7 @@ impl Target {
    /// Whether this target is a sheet, drawn anew each time it opens, about
    /// something that may have changed since it was last open.
    pub const fn reopens(self) -> bool {
-      matches!(self, Self::Action | Self::ActionTop | Self::Status)
+      self.menu() || matches!(self, Self::Action | Self::ActionTop | Self::Status)
    }
 
    /// The name in DM row `id` when it stretches across its row, as it does
