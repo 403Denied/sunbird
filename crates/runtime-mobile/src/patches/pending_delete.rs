@@ -37,5 +37,5 @@ pub fn install() {
    };
    // SAFETY: `found` is of the running client, and `attach` returns the
    // trampoline, which stays since dropping a hook leaves it in place.
-   unsafe { phoenix_runtime::pending_delete::install(found, attach) };
+   unsafe { phoenix_runtime::pending_delete::install(&found, attach) };
 }

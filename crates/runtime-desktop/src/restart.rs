@@ -21,6 +21,7 @@ use phoenix_hook::{
    image::Image,
 };
 use phoenix_sigs::locate::{
+   RELAUNCH_FLAG,
    WINDOWS_RESTART_SCRIPT,
    windows_restart_script,
 };
@@ -46,10 +47,6 @@ $opts = @{}
 if ($arguments) { $opts.ArgumentList = $arguments }
 Start-Process -FilePath $exePath @opts
 "#;
-
-/// Build 2498's Ctrl+R starts `Discord.exe --phoenix-relaunch <pid>`, which
-/// waits for this process and starts Discord without Sunbird.
-const RELAUNCH_FLAG: &[u8] = b"--phoenix-relaunch";
 
 type CreateProcessW = unsafe extern "system" fn(
    app: *const u16,
@@ -81,7 +78,8 @@ fn redirect_script(image: &Image<'static>) {
    let addr = match crate::located::get("locate::windows_restart_script", || {
       windows_restart_script(image)
    }) {
-      Ok(addr) => addr,
+      Ok(Some(addr)) => addr,
+      Ok(None) => return,
       Err(err) => {
          log::warn!("could not redirect Discord restart: {err}");
          return;
