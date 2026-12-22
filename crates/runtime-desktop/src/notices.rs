@@ -210,7 +210,8 @@ fn expire(native_animation: bool) {
       let mut shown = shown();
       let now = Instant::now();
       let before = shown.len();
-      shown.retain(|shown| shown.until.is_none_or(|until| until > now));
+      let swiped = SWIPED_ID.load(Ordering::Acquire);
+      shown.retain(|shown| shown.id == swiped || shown.until.is_none_or(|until| until > now));
       let waiting = shown.len().saturating_sub(MAX_SHOWN);
       if !native_animation && shown[waiting..].iter().any(|shown| shown.until.is_some()) {
          animate_at.get_or_insert(now + FALLBACK_TICK);
@@ -353,6 +354,98 @@ unsafe fn close_press(
          dismiss(data as u64);
       }
    });
+}
+
+/// A banner following the pointer, `offset` px right of its press at `grab`.
+#[derive(Clone, Copy)]
+struct Swipe {
+   id:     u64,
+   grab:   f32,
+   offset: f32,
+}
+
+static SWIPE: Mutex<Option<Swipe>> = Mutex::new(None);
+/// Banner ID of the active swipe (0 when none), read lock-free by [`expire`]
+/// and [`swiping`] without taking [`SWIPE`].
+static SWIPED_ID: AtomicU64 = AtomicU64::new(0);
+/// How far right a released banner has to have gone to close.
+const SWIPE_CLOSE: f32 = 64.0;
+
+fn swipe() -> MutexGuard<'static, Option<Swipe>> {
+   SWIPE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn clear_swipe(swipe: &mut Option<Swipe>) {
+   *swipe = None;
+   SWIPED_ID.store(0, Ordering::Release);
+}
+
+/// Whether a banner is being swiped, for the pump that keeps frames coming.
+pub fn swiping() -> bool {
+   SWIPED_ID.load(Ordering::Acquire) != 0
+}
+
+/// The banner's ID rides in the data pointer, as in [`CLOSE_VTBL`].
+static SWIPE_VTBL: RcFnVtbl = RcFnVtbl::zst(swipe_press as *const c_void);
+
+/// Rust ABI like [`close_press`]. Moves are polled: only x86 locates them.
+unsafe fn swipe_press(
+   data: *const u8,
+   event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == crate::modal::PHASE_BUBBLE
+         && crate::double_click::primary_press(event.cast())
+         && !swiping()
+         && crate::modal::hovered(hitbox, window)
+         && let Some(at) = phoenix_ui_desktop::pointer()
+      {
+         let id = data as u64;
+         *swipe() = Some(Swipe {
+            id,
+            grab: at.x,
+            offset: 0.0,
+         });
+         SWIPED_ID.store(id, Ordering::Release);
+         // Nothing else repaints while the pointer is over our overlay.
+         crate::modal::refresh_overlays();
+      }
+   });
+}
+
+/// Moves the swiped banner with the pointer, while the button is held.
+fn step_swipe() -> Option<Swipe> {
+   let mut swipe = swipe();
+   let live = swipe.as_mut()?;
+   let id = live.id;
+   let drawn = shown()
+      .iter()
+      .rev()
+      .take(MAX_SHOWN)
+      .any(|shown| shown.id == id);
+   if !drawn {
+      clear_swipe(&mut swipe);
+      return None;
+   }
+   let pointer = phoenix_ui_desktop::pointer();
+   if let Some(at) = pointer.filter(|at| at.primary_down) {
+      live.offset = (at.x - live.grab).max(0.0);
+      return Some(*live);
+   }
+   // Use the release position when the OS still gives one (fast flicks between
+   // frames), falling back to the last held frame when `None` (Wayland outside
+   // the window).
+   let offset = pointer.map_or(live.offset, |at| (at.x - live.grab).max(0.0));
+   clear_swipe(&mut swipe);
+   drop(swipe);
+   if offset >= SWIPE_CLOSE {
+      dismiss(id);
+   }
+   None
 }
 
 fn push_close(header: RawDiv, id: u64, muted: phoenix_themes::Color) -> Option<RawDiv> {
@@ -498,6 +591,8 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
             buttons = gpui::push_raw_button(buttons, button);
          }
       }
+      // No swipe starts on a button: it would move along and be pressed.
+      crate::modal::swallow_presses(&mut buttons);
       card = gpui::push_div(card, right_aligned(buttons)?);
    }
    // What is left of a timed banner, shrinking toward its close.
@@ -528,18 +623,22 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   let swiped = step_swipe();
    let now = Instant::now();
    let (up, waiting): (Vec<_>, usize) = {
       let mut shown = shown();
       let waiting = shown.len().saturating_sub(MAX_SHOWN);
       let mut started = false;
       for entry in &mut shown[waiting..] {
-         if entry.until.is_none()
+         // Its countdown starts over, or it could run out in the hand.
+         let held = swiped.is_some_and(|live| live.id == entry.id);
+         if (held || entry.until.is_none())
             && let Some(duration) = entry.notice.duration
          {
             // A `durationMs` past what `Instant` holds stays until closed.
+            let was_none = entry.until.is_none();
             entry.until = now.checked_add(duration);
-            started |= entry.until.is_some();
+            started |= was_none && entry.until.is_some();
          }
       }
       let up = shown[waiting..]
@@ -587,15 +686,32 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       stack = gpui::push_div(stack, waiting_pill(waiting)?);
    }
    let mut animating = false;
+   let mut swiped_drawn = false;
    for (slot, (id, notice, left)) in up.iter().enumerate() {
-      if let Some(banner) = banner(slot, *id, notice, *left) {
+      if let Some(mut banner) = banner(slot, *id, notice, *left) {
+         crate::modal::listen_mouse_down(&mut banner, *id as *mut u8, &SWIPE_VTBL);
+         if let Some(live) = swiped.filter(|live| live.id == *id) {
+            swiped_drawn = true;
+            gpui::style_div(&mut banner, |s| {
+               s.length(s.at.margin[3], gpui_px(live.offset));
+               s.length(s.at.margin[1], gpui_px(-live.offset));
+               s.float(s.at.opacity, (1.0 - live.offset / width).max(0.2));
+            });
+         }
          stack = gpui::push_div(stack, banner);
          animating |= left.is_some_and(|left| left > 0.0);
       }
    }
-   if animating {
-      // SAFETY: the render's live window and app, as supplied by the caller.
-      unsafe { crate::modal::request_animation_frame(window, app) };
+   if swiped_drawn {
+      crate::modal::schedule_next_frame(window, app);
+   } else {
+      if swiped.is_some() {
+         clear_swipe(&mut swipe());
+      }
+      if animating {
+         // SAFETY: the render's live window and app, as supplied by the caller.
+         unsafe { crate::modal::request_animation_frame(window, app) };
+      }
    }
    Some(stack)
 }
