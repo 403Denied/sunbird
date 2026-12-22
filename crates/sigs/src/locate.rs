@@ -4038,7 +4038,12 @@ fn stack_arity_where(
 /// stack is read by an SSE instruction, which [`stack_arity`] leaves out.
 #[cfg(desktop_locators)]
 pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
-   const PASSED: usize = 8;
+   passes_on_limit(ix, func, 8)
+}
+
+/// Only the Win64 SVG painter has a separate ninth place.
+#[cfg(desktop_locators)]
+fn passes_on_limit(ix: &Index<'_>, func: &Func<'_>, passed: usize) -> Found<()> {
    let mut floats = None::<usize>;
    if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
       crate::index::flow::walk(ix.isa, &framed_steps(func), |_, step, vals| {
@@ -4056,7 +4061,7 @@ pub(crate) fn passes_on(ix: &Index<'_>, func: &Func<'_>) -> Found<()> {
       });
    }
    match stack_arity(ix, func).max(floats) {
-      Some(arity) if arity > PASSED => {
+      Some(arity) if arity > passed => {
          Err(format!(
             "{func:?} takes {arity} arguments, more than a hook passes on"
          ))

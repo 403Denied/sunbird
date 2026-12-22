@@ -13,6 +13,7 @@ use crate::{
    Found,
    index::{
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -24,8 +25,10 @@ use crate::{
    locate::{
       fields,
       hosted::{
+         Call,
          Stored,
          anchored_calls,
+         calls_from,
          empty_vec,
          extent,
          inlined,
@@ -109,20 +112,27 @@ pub fn slider(ix: &Index<'_>) -> Found<Option<Slider>> {
          Err(err) => misses.push(format!("{}: {err}", String::from_utf8_lossy(anchor))),
       }
    }
-   let new = match made {
-      Some(new) => new,
+   let candidates = match made {
+      Some(new) => vec![new],
       None if inlines => return Ok(None),
-      None => return Err(misses.join("; ")),
+      None if matches!(ix.isa, Isa::X86_64 { win64: true }) => windows_candidates(ix),
+      None => Vec::new(),
    };
-   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
-   let built = extent(ix, new, 8)?;
-   if built > size {
-      return Err(format!(
-         "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
-      ));
+   if candidates.is_empty() {
+      return Err(misses.join("; "));
    }
-   let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
-   let (percent, no_bubble) = flags(ix, new)?;
+   let (into_any, size) = fields::into_any(ix, "slider::Slider")?;
+   let (new, marks, percent, no_bubble) = verified(candidates, |new| {
+      let built = extent(ix, new, 8)?;
+      if built > size {
+         return Err(format!(
+            "Slider::new fills {built:#x} of a {size:#x}-byte Slider"
+         ));
+      }
+      let marks = empty_vec(ix, new, MARK_ALIGN).or_else(|_| dangling(ix, new))?;
+      let (percent, no_bubble) = flags(ix, new)?;
+      Ok((new, marks, percent, no_bubble))
+   })?;
    let (state_new, state) = state_new(ix)?;
    Ok(Some(Slider {
       new,
@@ -143,12 +153,53 @@ fn new_at(ix: &Index<'_>, anchor: &[u8]) -> Found<Option<usize>> {
    if inlined(ix, &page, hit) {
       return Ok(None);
    }
-   let len = u64::try_from(anchor.len()).map_err(|err| err.to_string())?;
-   calls
-      .iter()
-      .find(|call| is_addr(call.args[0], hit) && call.args[1] == Val::Imm(len))
-      .map(|call| Some(call.callee))
+   constructors(calls, hit, anchor)
+      .next()
+      .map(Some)
       .ok_or_else(|| format!("{page:?} doesn't make a Slider"))
+}
+
+fn constructors(calls: Vec<Call>, hit: usize, anchor: &[u8]) -> impl Iterator<Item = usize> {
+   let len = Val::Imm(anchor.len() as u64);
+   calls
+      .into_iter()
+      .filter(move |call| is_addr(call.args[0], hit) && call.args[1] == len)
+      .map(|call| call.callee)
+}
+
+/// Windows 101989 uses the zoom and volume ids on multiple pages. A call
+/// taking one of those ids may build another kind of control.
+fn windows_candidates(ix: &Index<'_>) -> Vec<usize> {
+   let mut candidates = Vec::new();
+   for anchor in ANCHORS {
+      for hit in ix.text(anchor) {
+         for page in ix.loaders(hit..hit + 1) {
+            if !inlined(ix, &page, hit)
+               && let Ok(calls) = calls_from(ix, &page, hit)
+            {
+               candidates.extend(constructors(calls, hit, anchor));
+            }
+         }
+      }
+   }
+   candidates
+}
+
+fn verified<T: Copy>(mut candidates: Vec<usize>, check: impl Fn(usize) -> Found<T>) -> Found<T> {
+   candidates.sort_unstable();
+   candidates.dedup();
+   let mut layouts = Vec::new();
+   let mut misses = Vec::new();
+   for new in candidates {
+      match check(new) {
+         Ok(layout) => layouts.push(layout),
+         Err(err) => misses.push(err),
+      }
+   }
+   if layouts.is_empty() && !misses.is_empty() {
+      return Err(misses.join("; "));
+   }
+   crate::one("Slider::new layout", &layouts)
 }
 
 /// `new`'s run of 8 `bool`s, zeroed but for the last, `percent`: the first
@@ -414,4 +465,22 @@ fn layout(ix: &Index<'_>, func: usize) -> Option<StateLayout> {
       max,
       step,
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::verified;
+
+   #[test]
+   fn only_one_distinct_constructor_may_pass_the_layout_checks() {
+      let check = |new| {
+         (new != 1)
+            .then_some(new)
+            .ok_or_else(|| "bad flags".to_owned())
+      };
+      assert_eq!(verified(vec![1, 2, 2], check), Ok(2));
+      assert!(verified(vec![2, 3], check).is_err());
+      assert!(verified(vec![1], check).is_err());
+      assert!(verified(Vec::new(), check).is_err());
+   }
 }

@@ -10,6 +10,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Op,
       Reg,
       Value,
@@ -44,10 +45,11 @@ const CUSTOM: usize = 8;
 /// return slot first.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ColorSwatches {
-   /// `new(sret, id ptr, id len, default, &Vec<u32>, value)`: the id as a
-   /// `&'static str`, then the default swatch's color, the presets (moved in)
-   /// and the picked color, each as 0xRRGGBB.
+   /// `new(sret, id, default, &Vec<u32>, value)`, moving in the presets.
+   /// Each color is 0xRRGGBB.
    pub new:        usize,
+   /// The id moves in as a `SharedString` instead of a static string slice.
+   pub shared_id:  bool,
    /// `into_any_element(sret, &self, &Location)`.
    pub into_any:   usize,
    pub size:       usize,
@@ -76,7 +78,9 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    }
    let new = anchored_new(&calls, hit, ANCHOR)?;
    let (into_any, size) = crate::locate::fields::into_any(ix, "color::ColorSwatches")?;
-   if extent(ix, new, 8)? != size {
+   let inner = extent(ix, new, 8)?;
+   let shared_id = inner != size;
+   if shared_id && (inner > size || !matches!(ix.isa, Isa::X86_64 { win64: true })) {
       return Err("ColorSwatches constructor and element sizes differ".to_owned());
    }
    let (picker, ..) = anchored_calls(ix, b"clips-editor-custom-color-picker")?;
@@ -101,11 +105,16 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
          if let Some(fields) = fields(ix, near, size)
             && let Some(actions) = closures(ix, near, picker.start)
          {
-            found.push((fields, actions));
+            let constructor = if shared_id {
+               hosted_new(ix, near, inner, size)?
+            } else {
+               new
+            };
+            found.push((constructor, fields, actions));
          }
       }
    }
-   let ((flag, custom), (on_change, popout, on_open, has_popout)) =
+   let (new, (flag, custom), (on_change, popout, on_open, has_popout)) =
       crate::only(found, "ColorSwatches setters")?;
    let mut spans = [
       (flag, 1),
@@ -127,6 +136,7 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
    }
    Ok(Some(ColorSwatches {
       new,
+      shared_id,
       into_any,
       size,
       flag,
@@ -136,6 +146,47 @@ pub fn color_swatches(ix: &Index<'_>) -> Found<Option<ColorSwatches>> {
       on_open,
       has_popout,
    }))
+}
+
+/// On Windows 101989 the store page builds the inner control. The clips editor
+/// wraps it in the hosted element. Its constructor reads the last word of a
+/// `SharedString` and tags the id before the first call, then copies the inner
+/// control into the result. The overload taking a whole `ElementId` does neither
+/// of those first two steps.
+fn hosted_new(ix: &Index<'_>, callees: &[usize], inner: usize, size: usize) -> Found<usize> {
+   let id = ix.isa.slot_arg(0).ok_or("no swatch id register")?;
+   let len = ix.isa.arg(2).ok_or("no copy length register")?;
+   let mut found = Vec::new();
+   for &callee in callees {
+      let Ok(func) = ix.func(callee) else { continue };
+      if func.size() > MOST_BUILDER || extent(ix, callee, 8) != Ok(size) {
+         continue;
+      }
+      let steps = func.steps();
+      let before_call = || {
+         steps
+            .iter()
+            .take_while(|step| !crate::index::flow::calls(step))
+      };
+      if before_call()
+         .any(|step| matches!(step.op, Op::Load { base, offset: 16, size: 8, .. } if base == id))
+         && before_call().any(|step| {
+            matches!(step.op, Op::Store {
+               value: Value::Imm(2),
+               offset: 0,
+               size: 1,
+               ..
+            })
+         })
+         && steps.windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Imm { reg, value } if reg == len && value == inner as u64)
+               && crate::index::flow::calls(&pair[1])
+         })
+      {
+         found.push(callee);
+      }
+   }
+   crate::only(found, "hosted ColorSwatches constructor")
 }
 
 /// One setter takes a bool and one takes the tag and value of an optional RGB.

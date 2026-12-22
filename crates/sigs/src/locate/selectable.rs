@@ -543,7 +543,7 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const LONGEST: usize = 0x400;
    let source = ix.source(SOURCE);
    let mut near = source.callers().into_iter().collect::<Vec<Func<'ix>>>();
-   near.extend(source);
+   near.extend(source.iter().copied());
    near.sort_unstable_by_key(|func| func.start);
    near.dedup_by_key(|func| func.start);
    near.retain(|func| func.size() <= LONGEST);
@@ -566,7 +566,7 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
       .partition(|func| allocations(ix, func) == ALLOCATIONS);
-   let found = if own.is_empty() {
+   let mut found = if own.is_empty() {
       rest
          .into_iter()
          .filter(|func| with_helpers(func) == ALLOCATIONS)
@@ -574,7 +574,52 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    } else {
       own
    };
+   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      // When construction allocates more, require a constructor in
+      // selectable.rs itself that fills the three words the scope clones.
+      found.extend(source.into_iter().filter(|func| {
+         func.size() <= LONGEST && allocations(ix, func) > ALLOCATIONS && builds_triple(ix, func)
+      }));
+   }
    crate::one("selection handle constructor", &found)
+}
+
+/// A Win64 triple takes only a return slot and initializes every word once.
+fn builds_triple(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let out = ix.isa.sret();
+   let steps = func.steps();
+   if write_extent(ix, func, out) != Handle::Triple.words() * 8
+      || super::stack_arity(ix, func).is_some()
+      || (1..4)
+         .filter_map(|n| ix.isa.arg(n))
+         .any(|reg| super::image::reads_before_writing(ix.isa, Some(ix.image), &steps, reg))
+   {
+      return false;
+   }
+   let mut writes = Vec::new();
+   for (step, mask) in steps.iter().zip(holders(ix.isa, &steps, out)) {
+      for access in accesses(ix, step) {
+         if mask & (1 << access.base) != 0 {
+            if !access.write {
+               return false;
+            }
+            writes.push((access.offset, access.size));
+         }
+      }
+   }
+   fills_triple(&mut writes)
+}
+
+fn fills_triple(writes: &mut [(isize, usize)]) -> bool {
+   writes.sort_unstable();
+   let mut end = 0;
+   for &(at, size) in writes.iter() {
+      if usize::try_from(at) != Ok(end) || !matches!(size, 8 | 16) {
+         return false;
+      }
+      end += size;
+   }
+   end == Handle::Triple.words() * 8
 }
 
 /// How many times `func` calls one allocator with an immediate size and
@@ -1156,4 +1201,20 @@ fn copies(ix: &Index<'_>, func: &Func<'_>, entry: Reg) -> usize {
       }
    });
    count.unwrap_or_else(|| read_extent(ix, func, entry))
+}
+
+#[cfg(test)]
+mod tests {
+   use super::fills_triple;
+
+   #[test]
+   fn the_return_slot_holds_three_complete_words() {
+      assert!(fills_triple(&mut [(16, 8), (0, 8), (8, 8)]));
+      assert!(fills_triple(&mut [(0, 16), (16, 8)]));
+      assert!(fills_triple(&mut [(0, 8), (8, 16)]));
+      assert!(!fills_triple(&mut [(0, 8), (16, 8)]));
+      assert!(!fills_triple(&mut [(0, 16), (8, 16)]));
+      assert!(!fills_triple(&mut [(0, 16), (16, 16)]));
+      assert!(!fills_triple(&mut [(0, 16), (16, 4), (20, 4)]));
+   }
 }

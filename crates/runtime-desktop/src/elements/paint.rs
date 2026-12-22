@@ -59,6 +59,9 @@ const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target:
 pub static HOOKS: [Hook; 4] = [
    hook!("paint glyph", painted::<GLYPH>),
    hook!("paint image", painted::<IMAGE>),
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   hook!("paint svg", painted_svg, ninth),
+   #[cfg(not(all(windows, target_arch = "x86_64")))]
    hook!("paint svg", painted::<SVG>),
    hook!("paint quad", painted::<QUAD>),
 ];
@@ -87,7 +90,35 @@ struct Memo {
 
 /// # Safety
 /// `call` is Discord's, of the paint function `KIND`.
-unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
+unsafe fn painted<const KIND: usize>(call: Call) -> usize {
+   // SAFETY: the caller's call of this painter.
+   unsafe { paint_with::<KIND>(call, |call| HOOKS[KIND].pass(call)) }
+}
+
+/// # Safety
+/// `call` is the SVG painter's call. Only the shared scene layout puts a
+/// ninth argument at the address supplied by `win64::enter`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe fn painted_svg(call: Call, ninth: *const usize) -> usize {
+   if !FOUND.get().is_some_and(|found| found.paints.svg_ninth) {
+      // SAFETY: the ordinary eight-place SVG layout.
+      return unsafe { painted::<SVG>(call) };
+   }
+   // SAFETY: the locator verified nine places. The caller's stack slot
+   // remains live until this synchronous call returns.
+   unsafe {
+      paint_with::<SVG>(call, |call| {
+         super::win64::forward(HOOKS[SVG].original(), call, ninth)
+      })
+   }
+}
+
+/// # Safety
+/// `call` belongs to the painter of `KIND`, and `pass` forwards the call to it.
+unsafe fn paint_with<const KIND: usize>(
+   mut call: Call,
+   pass: impl FnOnce(&Call) -> usize,
+) -> usize {
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    {
       let mut done = false;
@@ -126,8 +157,7 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
    });
-   // SAFETY: the caller's call, its subject at most swapped for a copy.
-   let out = unsafe { HOOKS[KIND].pass(&call) };
+   let out = pass(&call);
    if let Some((at, clip)) = clip {
       // SAFETY: the window's own clip, which painting a quad neither moves nor
       // drops.

@@ -345,18 +345,22 @@ pub enum SectionArgs {
    Packed,
 }
 
-/// The one function that loads both the Privacy and Notifications pages'
-/// loading ids, and the page byte it reads first.
+/// The User Settings renderer and the first page byte it reads.
 ///
-/// The byte is read off `self` or a copy of it, at an offset a page byte sits
-/// at. 2.0.100825 dropped `account-loading`, which this used to find it by
-/// alone.
+/// Windows x64 2.0.101989 dropped `privacy-loading`. When it's absent,
+/// require the Accessibility and Developer Options ids in the same renderer.
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
 
-   let func = ix
-      .literal(b"privacy-loading")
-      .one("settings page loading ids load")?;
+   let privacy = ix.literal(b"privacy-loading");
+   let renderers =
+      if privacy.is_empty() && matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+         ix.literal(b"accessibility-loading")
+            .and(&ix.literal(b"developer-options-loading"))
+      } else {
+         privacy
+      };
+   let func = renderers.one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
@@ -1066,7 +1070,8 @@ fn named<'a>(
 ///
 /// It is one of the functions that can panic in
 /// `nav/settings/user/host/load.rs`, reads the page byte early, and at least
-/// three page setters call it right after storing it.
+/// three page setters call it right after storing it, directly or through
+/// a shared helper on Windows x64 2.0.101989.
 ///
 /// Before 2.0.100825 the setters a sidebar row runs stored and called it
 /// unconditionally, so clicking the page already shown called it too.
@@ -1076,7 +1081,6 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
    const HEAD: usize = 64;
    // Setters run one or two calls between the store and the handler's call.
    const REACH: usize = 16;
-   const SETTERS: usize = 3;
 
    let offset = isize::try_from(page_offset).map_err(|err| err.to_string())?;
    let reads = |steps: &[Step]| {
@@ -1102,11 +1106,91 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
                   steps[call.saturating_sub(REACH)..call].iter().any(stores)
                })
          });
-         setters.count() >= SETTERS
+         setters.count() >= PAGE_SETTERS || split_page_setter(ix, handler, offset).is_some()
       })
       .map(|handler| handler.start)
       .collect::<Vec<_>>();
    one("settings page-changed handler", &found)
+}
+
+const PAGE_SETTERS: usize = 3;
+
+/// On Windows x64 2.0.101989 several paths call the same page writer just
+/// before the page-changed handler. The sidebar setter forwards its three
+/// arguments to the writer and then calls the handler with state and cx.
+fn split_page_setter(ix: &Index<'_>, handler: &Func<'_>, offset: isize) -> Option<usize> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+      return None;
+   }
+   // The writer receives the page in the register the handler receives cx in.
+   let (state, page, cx) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?);
+   let callers = handler.callers();
+   let mut setters = Vec::new();
+   for caller in callers.iter() {
+      let steps = caller.head(16);
+      let mut calls = steps.iter().filter(|step| flow::calls(step));
+      let (Some(first), Some(second)) = (calls.next(), calls.next()) else {
+         continue;
+      };
+      let Op::Call(writer) = first.op else {
+         continue;
+      };
+      if second.op != Op::Call(handler.start) || writer == handler.start {
+         continue;
+      }
+      let forwards = |entry, arg| {
+         let mut passed = false;
+         flow::follow(ix.isa, &steps, entry, |step, holds| {
+            if step.at == first.at {
+               passed = holds(entry);
+            }
+            if step.at == second.at && entry != page {
+               passed &= holds(arg);
+            }
+         });
+         passed
+      };
+      if !forwards(state, state) || !forwards(page, page) || !forwards(cx, page) {
+         continue;
+      }
+      let Ok(write) = ix.func(writer) else {
+         continue;
+      };
+      let mut read = false;
+      let mut stored = false;
+      flow::follow(ix.isa, &write.head(80), state, |step, holds| {
+         match step.op {
+            Op::Load {
+               base,
+               offset: at,
+               size: 1,
+               ..
+            } if at == offset && holds(base) => read = true,
+            Op::Store {
+               base,
+               offset: at,
+               size: 1,
+               ..
+            } if at == offset && holds(base) => stored |= read,
+            _ => {},
+         }
+      });
+      if stored
+         && callers
+            .iter()
+            .filter(|other| {
+               other
+                  .calls()
+                  .windows(2)
+                  .any(|pair| pair == [writer, handler.start])
+            })
+            .count()
+            >= PAGE_SETTERS
+      {
+         setters.push(caller.start);
+      }
+   }
+   one("split settings page setter", &setters).ok()
 }
 
 /// Discord's page setter and the select a sidebar row runs before it.
@@ -1124,9 +1208,9 @@ pub struct PageSelect {
 /// Discord's page setter and the select its callers gate it on.
 ///
 /// The setter is the one caller of the page-changed handler (`changed`) that
-/// stores its second argument into its first at the page offset and that a
-/// select gates. The select is the last call before a call of the setter,
-/// followed by a compare and a branch.
+/// stores its second argument into its first at the page offset, directly
+/// or through a helper, and that a select gates. The select is the last call
+/// before a call of the setter, followed by a compare and a branch.
 pub fn settings_page_select(
    ix: &Index<'_>,
    page_offset: usize,
@@ -1154,6 +1238,9 @@ pub fn settings_page_select(
       })
       .map(|func| func.start)
       .collect::<Vec<_>>();
+   if setters.is_empty() {
+      setters.extend(split_page_setter(ix, &ix.func(changed)?, offset));
+   }
    setters.sort_unstable();
    setters.dedup();
    // 2498 has a second setter, which stores the page and runs the handler
@@ -1206,6 +1293,36 @@ fn page_selects(ix: &Index<'_>, setter: usize, reach: usize) -> Found<Vec<usize>
       }
    }
    Ok(selects)
+}
+
+#[test]
+fn split_setter_needs_the_page_field_context_and_shared_writer() {
+   use crate::index::{
+      Isa,
+      test_image::{BASE, macho},
+   };
+
+   let find = |field, restore, third| {
+      // Handler, select, then writer. The setter saves state and cx before
+      // the writer and restores them as the handler's first two arguments.
+      let code = vec![
+         0xC3, 0xC3, 0x8A, 0x41, 8, 0x88, 0x51, field, 0xC3,
+         0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC6, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF,
+         0x48, 0x89, 0xF9, 0x48, 0x89, restore, 0xE8, 0xE1, 0xFF, 0xFF, 0xFF, 0xC3,
+         // Two other callers run the same writer and handler.
+         0xE8, 0xDD, 0xFF, 0xFF, 0xFF, 0xE8, 0xD6, 0xFF, 0xFF, 0xFF, 0xC3,
+         0xE8, third, 0xFF, 0xFF, 0xFF, 0xE8, 0xCB, 0xFF, 0xFF, 0xFF, 0xC3,
+         // Row click compares the select result before running the setter.
+         0xE8, 0xC6, 0xFF, 0xFF, 0xFF, 0x3C, 2, 0x75, 5, 0xE8, 0xC5, 0xFF, 0xFF, 0xFF, 0xC3,
+      ];
+      let image = macho(code, &[1, 1, 1, 7, 23, 11, 11]);
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      settings_page_select(&ix, 8, BASE).map(|pages| (pages.setter, pages.select))
+   };
+   assert_eq!(find(8, 0xF2, 0xD2), Ok((BASE + 9, BASE + 1)));
+   assert!(find(9, 0xF2, 0xD2).is_err());
+   assert!(find(8, 0xFA, 0xD2).is_err());
+   assert!(find(8, 0xF2, 0xD1).is_err());
 }
 
 /// The client's own message deletes, found from the `MESSAGE_DELETE` handler.
@@ -1613,9 +1730,9 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 
 /// Discord's settings setter, `fn(sret, client, key, key_len, value)`.
 ///
-/// Phoenix split edits out of `ops/settings.rs`. In either file, the setter has
-/// several callers and calls one helper dozens of times: each dotted-key branch
-/// validates its value and calls the same apply helper.
+/// Phoenix split edits out of `ops/settings.rs`. The setter has several
+/// callers and either applies each dotted key separately or looks up the
+/// common switches in a table.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
    const REPEATS: usize = 50;
@@ -1630,7 +1747,7 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
       for (_, callee) in func.calls_at() {
          *counts.entry(callee).or_default() += 1;
       }
-      if counts.values().copied().max().unwrap_or(0) >= REPEATS {
+      if counts.values().copied().max().unwrap_or(0) >= REPEATS || game_activity_edit(ix, &func) {
          found.push(func.start);
       }
    }
@@ -1638,6 +1755,90 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
       .check(ix, "user settings setter", setter)?;
    Ok(setter)
+}
+
+/// Windows 2.0.101989 moved switches into a table, removing the
+/// repeated calls. The game activity branch still compares the two pieces
+/// of its key, checks the fifth argument's bool tag and reads its value.
+fn game_activity_edit(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   const BOOL_TAG: u64 = 0x8000_0000_0000_0001;
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true })
+      || stack_arity(ix, func) != Some(5)
+   {
+      return false;
+   }
+   let compares = |step: &Step, key: &[u8]| {
+      let Op::Global {
+         target,
+         store: false,
+      } = step.op
+      else {
+         return false;
+      };
+      matches!(step.native, Native::X86(iced_x86::Mnemonic::Pcmpeqb))
+         && ix.image.read(target, key.len()) == Some(key)
+   };
+   let steps = func.steps();
+   let regs = crate::locate::regs_of(ix, &steps);
+   steps.array_windows::<11>().enumerate().any(|(i, branch)| {
+      let [tail, head, _, _, _, miss, tag, value, check, reject, byte] = branch;
+      let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = value.op
+      else {
+         return false;
+      };
+      let Val::Stack(at) = regs[i + 7][usize::from(base)] else {
+         return false;
+      };
+      compares(tail, b"ent_game")
+         && compares(head, b"status.show_curr")
+         && matches!(miss.op, Op::Branch(_))
+         && matches!(tag.op, Op::Imm {
+            value: BOOL_TAG,
+            ..
+         })
+         && crate::locate::stack_arg(ix, at + offset) == Some(4)
+         && matches!(check.native, Native::X86(iced_x86::Mnemonic::Cmp))
+         && crate::locate::x86_memory(ix, check) == Some((reg, 0, 8))
+         && matches!(reject.op, Op::Branch(_))
+         && matches!(byte.op, Op::Load { base, offset: 8, size: 1, .. } if base == reg)
+   })
+}
+
+#[test]
+fn game_activity_requires_the_fifth_argument_to_be_a_tagged_bool() {
+   use crate::index::{
+      Isa,
+      test_image::{
+         BASE,
+         macho,
+      },
+   };
+   let matches = |slot, tag, cmp, value| {
+      let mut code = vec![
+         0x66, 0x0F, 0x74, 0x0D, 49, 0, 0, 0, // pcmpeqb xmm1, tail
+         0x66, 0x0F, 0x74, 0x05, 57, 0, 0, 0, // pcmpeqb xmm0, head
+         0x66, 0x0F, 0xDB, 0xC1, 0x66, 0x0F, 0xD7, 0xC0, // pand, pmovmskb
+         0x3D, 0xFF, 0xFF, 0, 0, 0x75, 25, // cmp eax, 0xffff; jne
+         0x48, 0xB8, tag, 0, 0, 0, 0, 0, 0, 0x80, // movabs rax, tag
+         0x48, 0x8B, 0x4C, 0x24, slot, // mov rcx, [rsp + slot]
+         0x48, 0x39, cmp, 0x75, 5, // cmp [rcx], rax; jne
+         0x44, 0x0F, 0xB6, 0x41, value, 0xC3, // movzx r8d, byte [rcx + value]; ret
+      ];
+      code.extend_from_slice(b"ent_game\0\0\0\0\0\0\0\0status.show_curr");
+      let image = macho(code, &[1, 57]);
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      game_activity_edit(&ix, &ix.func(BASE).unwrap())
+   };
+   assert!(matches(0x28, 1, 1, 8));
+   assert!(!matches(0x30, 1, 1, 8));
+   assert!(!matches(0x28, 2, 1, 8));
+   assert!(!matches(0x28, 1, 2, 8));
+   assert!(!matches(0x28, 1, 1, 16));
 }
 
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.

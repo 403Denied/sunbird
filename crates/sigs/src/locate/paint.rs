@@ -10,6 +10,7 @@ use crate::{
       Func,
       Funcs,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -24,8 +25,10 @@ use crate::{
       kept,
       memory_operand,
       passes_on,
+      passes_on_limit,
       regs_of,
       stack_arg,
+      stack_arity,
    },
    only,
 };
@@ -35,22 +38,24 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Paints {
    /// `paint_glyph(window, font_id, glyph_id, &color, x, y, size)`.
-   pub glyph:   usize,
+   pub glyph:     usize,
    /// `paint_image(window, &bounds, _, &corner_radii, ..)`.
-   pub image:   usize,
+   pub image:     usize,
    /// `paint_svg(window, &bounds, .., &color)`.
-   pub svg:     usize,
+   pub svg:       usize,
+   /// The shared scene insertion path on Win64 passes one more SVG argument.
+   pub svg_ninth: bool,
    /// `paint_quad(window, &PaintQuad)`.
-   pub quad:    usize,
+   pub quad:      usize,
    /// Which integer argument, counted from zero, points to the color, the
    /// corner radii, the color and the quad, in the order of the functions
    /// above. System V passes the seventh on, `paint_svg`'s color among
    /// them, on the stack.
-   pub subject: [usize; 4],
-   pub shape:   QuadShape,
+   pub subject:   [usize; 4],
+   pub shape:     QuadShape,
    /// Where `Window` keeps the pointer of its stack of content masks, the
    /// bounds in pixels that clip what is painted. Its length comes after it.
-   pub clips:   Option<usize>,
+   pub clips:     Option<usize>,
 }
 
 /// Where `gpui::PaintQuad`, laid out as the compiler chose, keeps what
@@ -109,7 +114,6 @@ const ATLAS: &[u8] = b"the atlas built no tile";
 /// pointer argument. What a hook replaces is decoded in each: the color or
 /// corners where the function reads 16 bytes ([`subject`]), and the quad.
 pub fn paints(ix: &Index<'_>) -> Found<Paints> {
-   const HEAD: usize = 24;
    let window = ix.source("src/window.rs");
    // Discord's surface painter can also mention both the atlas and window.rs.
    // Only the image painter takes the corners through a separate pointer.
@@ -118,11 +122,107 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       .and(&window)
       .into_iter()
       .filter_map(|image| {
-         let corners = subject(ix, &image.steps(), "paint_image's corners").ok()?;
+         let corners = image_corners(ix, &image).ok()?;
          Some((image, corners))
       })
       .collect::<Vec<_>>();
    let (image, corners) = crate::one("paint_image", &images)?;
+   let (glyph, svg, painters, svg_ninth) = painters_for(ix, image, &window)?;
+   let quads = painters
+      .iter()
+      .copied()
+      .filter_map(|func| {
+         let steps = func.steps();
+         let read = (1..8)
+            .filter(|&index| reads(ix, &steps, index) != (0, false))
+            .collect::<Vec<_>>();
+         let index = crate::one("quad", &read).ok()?;
+         Some((func, index, quad_shape(ix, &func, ix.isa.arg(index)?).ok()?))
+      })
+      .collect::<Vec<_>>();
+   let (quad, quad_arg, shape) = crate::one("paint_quad", &quads)?;
+   passes_on_limit(ix, &svg, if svg_ninth { 9 } else { 8 })?;
+   for func in [&glyph, &image, &quad] {
+      passes_on(ix, func)?;
+   }
+   let subject = [
+      subject(ix, &glyph.steps(), "paint_glyph's color")?,
+      corners,
+      subject(ix, &svg.steps(), "paint_svg's color")?,
+      quad_arg,
+   ];
+   Ok(Paints {
+      glyph: glyph.start,
+      image: image.start,
+      svg: svg.start,
+      svg_ninth,
+      quad: quad.start,
+      subject,
+      shape,
+      clips: only(clips(ix, &quad), "window content masks").ok(),
+   })
+}
+
+/// Some Windows builds share one scene insertion function across all
+/// primitives. The SVG painter is called from `elements/svg.rs` and uses
+/// two insertions. Glyphs are reached through `elements/text.rs` and use
+/// the same window content mask. Their colors are the only standalone
+/// 16-byte arguments. The quad is checked separately by its full shape.
+fn scene_painters<'ix>(
+   ix: &'ix Index<'ix>,
+   image: Func<'ix>,
+) -> Found<(Func<'ix>, Func<'ix>, Funcs<'ix>, bool)> {
+   let svgs = ix
+      .source("elements/svg.rs")
+      .iter()
+      .flat_map(Func::calls)
+      .filter_map(|at| ix.func(at).ok())
+      .filter(|svg| stack_arity(ix, svg) == Some(9))
+      .filter(|svg| subject(ix, &svg.steps(), "SVG color") == Ok(7))
+      .map(|svg| svg.start)
+      .collect::<Vec<_>>();
+   let svg = ix.func(only(svgs, "SVG painter")?)?;
+   let mask = only(clips(ix, &svg), "SVG window mask")?;
+   let calls = svg.calls();
+   let image_calls = image.calls();
+   let shared = calls
+      .iter()
+      .copied()
+      .filter(|addr| {
+         image_calls.contains(addr) && calls.iter().filter(|&at| at == addr).count() == 2
+      })
+      .filter_map(|addr| ix.func(addr).ok())
+      .filter(|func| func.calls().len() >= 8)
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   let insert = ix.func(only(shared, "shared scene insertion")?)?;
+   let text = ix.source("elements/text.rs");
+   let painters = insert
+      .callers()
+      .filter(|func| clips(ix, func).contains(&mask));
+   let glyphs = painters
+      .iter()
+      .copied()
+      .filter(|func| stack_arity(ix, func) == Some(7))
+      .filter(|func| subject(ix, &func.steps(), "glyph color") == Ok(6))
+      .filter(|func| {
+         func.callers().iter().any(|caller| {
+            caller
+               .callers()
+               .iter()
+               .any(|parent| text.iter().any(|t| t.start == parent.start))
+         })
+      })
+      .collect::<Vec<_>>();
+   Ok((crate::one("paint_glyph", &glyphs)?, svg, painters, true))
+}
+
+fn painters_for<'ix>(
+   ix: &'ix Index<'ix>,
+   image: Func<'ix>,
+   window: &Funcs<'ix>,
+) -> Found<(Func<'ix>, Func<'ix>, Funcs<'ix>, bool)> {
+   const HEAD: usize = 24;
    let mut calls = image.calls();
    calls.sort_unstable();
    calls.dedup();
@@ -143,6 +243,9 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
          Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
       })
       .collect::<Vec<_>>();
+   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      return scene_painters(ix, image);
+   }
    let [(ref inserts, glyph)] = found[..] else {
       return Err(format!(
          "paint_image and paint_glyph share {} inserts",
@@ -157,38 +260,7 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       .filter(|func| func.start != glyph.start)
       .filter(|func| matches!(inserted(func, inserts)[..], [one] if shared.contains(&one)))
       .collect::<Vec<_>>();
-   let svg = crate::one("paint_svg", &svg)?;
-   let quads = painters
-      .iter()
-      .copied()
-      .filter_map(|func| {
-         let steps = func.steps();
-         let read = (1..8)
-            .filter(|&index| reads(ix, &steps, index) != (0, false))
-            .collect::<Vec<_>>();
-         let index = crate::one("quad", &read).ok()?;
-         Some((func, index, quad_shape(ix, &func, ix.isa.arg(index)?).ok()?))
-      })
-      .collect::<Vec<_>>();
-   let (quad, quad_arg, shape) = crate::one("paint_quad", &quads)?;
-   for func in [&glyph, &image, &svg, &quad] {
-      passes_on(ix, func)?;
-   }
-   let subject = [
-      subject(ix, &glyph.steps(), "paint_glyph's color")?,
-      corners,
-      subject(ix, &svg.steps(), "paint_svg's color")?,
-      quad_arg,
-   ];
-   Ok(Paints {
-      glyph: glyph.start,
-      image: image.start,
-      svg: svg.start,
-      quad: quad.start,
-      subject,
-      shape,
-      clips: only(clips(ix, &quad), "window content masks").ok(),
-   })
+   Ok((glyph, crate::one("paint_svg", &svg)?, painters, false))
 }
 
 /// The arguments of `paint_image` needed to paint the picture again.
@@ -210,7 +282,8 @@ pub struct Picture {
 /// through the frame number.
 #[cfg(x86_desktop)]
 pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
-   let steps = ix.func(image)?.steps();
+   let image = ix.func(image)?;
+   let steps = image.steps();
    let bounds = (1..8)
       .filter(|&index| reads(ix, &steps, index) == (u16::MAX, true))
       .collect::<Vec<_>>();
@@ -239,7 +312,7 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
       })
       .collect::<Vec<_>>();
    let gray = only(bytes, "paint_image's gray flag")?;
-   let corners = subject(ix, &steps, "paint_image's corners")?;
+   let corners = image_corners(ix, &image)?;
    let pictures = (1..gray)
       .filter(|index| !bounds.contains(index) && *index != corners)
       .filter(|&index| reads(ix, &steps, index) != (0, false))
@@ -334,6 +407,37 @@ fn reads_last_mask(ix: &Index<'_>, tail: &[Step], ptr: Reg, len: Reg) -> bool {
    }
 }
 
+/// On Windows 2.0.101989 a second path through the corner clamp appears
+/// after an early return. The fast path passes its corners to a helper
+/// which calls the clamp itself. Verify the two bounds, the forwarded
+/// 16-byte argument and the arity before using this shape.
+fn image_corners(ix: &Index<'_>, image: &Func<'_>) -> Found<usize> {
+   let steps = image.steps();
+   let corners = subject(ix, &steps, "paint_image's corners");
+   if corners.is_ok()
+      || !matches!(ix.isa, Isa::X86_64 { win64: true })
+      || stack_arity(ix, image) != Some(7)
+      || reads(ix, &steps, 3) != (0, false)
+      || !(1..=2).all(|index| reads(ix, &steps, index) == (u16::MAX, true))
+   {
+      return corners;
+   }
+   let (Some(arg), Some(next)) = (ix.isa.arg(3), ix.isa.arg(2)) else {
+      return corners;
+   };
+   let mut forwarded = false;
+   flow::follow(ix.isa, &steps, arg, |step, holds| {
+      if let Op::Call(target) = step.op
+         && holds(next)
+         && let Ok(helper) = ix.func(target)
+         && reads_through(ix, &helper.steps(), next, true) == (u16::MAX, false)
+      {
+         forwarded = true;
+      }
+   });
+   if forwarded { Ok(3) } else { corners }
+}
+
 /// The pointer a rule changes in a paint function: the one argument through
 /// which it, or a function it hands it to, reads exactly the 16 bytes of an
 /// `Hsla` or a set of corners. Bounds and a matrix lead to more ([`reads`]).
@@ -420,6 +524,7 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u1
             read(offset, size);
          }
          if let Float::Add { a, b, .. } = float {
+            past |= matches!(b, Operand::Mem { base, offset: 8 | 12, size: 4 } if holds(base));
             past |= [a, b]
                .iter()
                .any(|&half| held.field(half, 8, holds) == Some(8));
@@ -973,7 +1078,8 @@ fn x86_float(ix: &Index<'_>, step: &Step) -> Option<Float> {
       (Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor, Operand::Reg(dst), _) if a == b => {
          Float::Zero(dst)
       },
-      (Mnemonic::Addps, Operand::Reg(dst), Some(b)) => {
+      (Mnemonic::Addss, ..) if !matches!(ix.isa, Isa::X86_64 { win64: true }) => return None,
+      (Mnemonic::Addps | Mnemonic::Addss, Operand::Reg(dst), Some(b)) => {
          Float::Add {
             dst,
             a: Operand::Reg(dst),
@@ -1050,11 +1156,39 @@ const fn writes_float(word: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-   use super::subject;
-   use crate::index::test_image::{
-      BASE,
-      arm64,
+   use super::{
+      reads,
+      subject,
    };
+   use crate::index::{
+      Index,
+      Isa,
+      test_image::{
+         BASE,
+         arm64,
+         macho,
+      },
+   };
+
+   #[test]
+   fn scalar_bounds_do_not_count_as_corners() {
+      // Read x and y and add width and height separately, beside a color.
+      let image = macho(
+         vec![
+            0xF3, 0x0F, 0x10, 0x02, // movss xmm0, [rdx]
+            0xF3, 0x0F, 0x10, 0x4A, 0x04, // movss xmm1, [rdx + 4]
+            0xF3, 0x0F, 0x58, 0x42, 0x08, // addss xmm0, [rdx + 8]
+            0xF3, 0x0F, 0x58, 0x4A, 0x0C, // addss xmm1, [rdx + 12]
+            0x41, 0x0F, 0x10, 0x10, // movups xmm2, [r8]
+            0xC3,
+         ],
+         &[1],
+      );
+      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      let steps = ix.func(BASE).expect("one painter").steps();
+      assert_eq!(reads(&ix, &steps, 1), (u16::MAX, true));
+      assert_eq!(subject(&ix, &steps, "color"), Ok(2));
+   }
 
    #[test]
    fn the_subject_is_the_one_color_or_corners() {

@@ -180,13 +180,18 @@ struct ColorPickerSymbols {
 
 static COLOR_PICKER: OnceLock<ColorPickerSymbols> = OnceLock::new();
 
-/// `new(sret, id ptr, id len, default, &mut Vec<u32>, value)`, each color
-/// 0xRRGGBB, moving the presets in.
 type SwatchesNewFn =
    unsafe extern "C" fn(*mut Raw, *const u8, usize, u32, *mut RawVec, u32) -> *mut Raw;
+type SharedNewFn =
+   unsafe extern "C" fn(*mut Raw, *mut SharedString, u32, *mut RawVec, u32) -> *mut Raw;
+
+enum SwatchesNew {
+   Static(SwatchesNewFn),
+   Shared(SharedNewFn),
+}
 
 struct SwatchesSymbols {
-   new:        SwatchesNewFn,
+   new:        SwatchesNew,
    into_any:   IntoAnyFn,
    flag:       usize,
    custom:     usize,
@@ -316,11 +321,15 @@ fn locate_color_swatches(ix: &crate::located::LazyIndex<'_>) {
    let Some(found) = usable("ColorSwatches", located, |found| found.size) else {
       return;
    };
-   // SAFETY: decoded from the store page's swatches, which call them with
-   // these Rust-ABI signatures.
+   // SAFETY: the locator checks the element size and distinguishes the clips
+   // editor's SharedString constructor from the store page's static id.
    let symbols = unsafe {
       SwatchesSymbols {
-         new:        std::mem::transmute::<usize, SwatchesNewFn>(found.new),
+         new:        if found.shared_id {
+            SwatchesNew::Shared(std::mem::transmute::<usize, SharedNewFn>(found.new))
+         } else {
+            SwatchesNew::Static(std::mem::transmute::<usize, SwatchesNewFn>(found.new))
+         },
          into_any:   std::mem::transmute::<usize, IntoAnyFn>(found.into_any),
          flag:       found.flag,
          custom:     found.custom,
@@ -380,14 +389,22 @@ pub fn color_swatches(
    // SAFETY: `new` builds into a buffer `locate_color_swatches` checked fits
    // it and moves `list` in.
    unsafe {
-      (found.new)(
-         &raw mut raw,
-         id.as_ptr(),
-         id.len(),
-         default,
-         &raw mut list,
-         value,
-      )
+      match found.new {
+         SwatchesNew::Static(new) => {
+            new(
+               &raw mut raw,
+               id.as_ptr(),
+               id.len(),
+               default,
+               &raw mut list,
+               value,
+            )
+         },
+         SwatchesNew::Shared(new) => {
+            let mut id = SharedString::from_static(id);
+            new(&raw mut raw, &raw mut id, default, &raw mut list, value)
+         },
+      }
    };
    raw.put(found.flag, true);
    if value != default && !presets.contains(&value) {

@@ -11,21 +11,35 @@
 use super::Call;
 
 unsafe extern "C-unwind" {
-   /// Entered by a hook's detour with its `fn(&Call) -> usize` in `rax`.
+   /// The SVG painter alone takes a second argument, the address of place nine.
    #[link_name = "sunbird_elements_enter"]
    pub fn enter();
    #[link_name = "sunbird_elements_forward"]
-   fn sunbird_elements_forward(target: unsafe extern "C" fn(), call: &Call) -> usize;
+   fn sunbird_elements_forward(
+      target: unsafe extern "C" fn(),
+      call: &Call,
+      svg_ninth: *const usize,
+   ) -> usize;
 }
 
 /// Calls `target` with the places of `call`.
 ///
 /// # Safety
-/// `target` takes what `call` holds, in at most eight places.
-pub unsafe fn forward(target: unsafe extern "C" fn(), call: &Call) -> usize {
+/// `target` takes what `call` holds in at most eight places, or is the
+/// nine-place SVG painter with a live final argument at `svg_ninth`.
+pub unsafe fn forward(
+   target: unsafe extern "C" fn(),
+   call: &Call,
+   svg_ninth: *const usize,
+) -> usize {
    // SAFETY: forwarded from the caller.
-   unsafe { sunbird_elements_forward(target, call) }
+   unsafe { sunbird_elements_forward(target, call, svg_ninth) }
 }
+
+const _: () = {
+   assert!(std::mem::offset_of!(Call, d) == 0x40);
+   assert!(std::mem::size_of::<Call>() == 0x60);
+};
 
 // `Call` is `#[repr(C)]`: `x` at 0, `d` at 0x40. A caller's place `n` is at
 // `rsp + 8 + 8 * n` on entry, under the return address.
@@ -57,6 +71,8 @@ std::arch::global_asm!(
    "movsd qword ptr [rsp + 0x70], xmm2",
    "movsd qword ptr [rsp + 0x78], xmm3",
    "lea rcx, [rsp + 0x20]",
+   // Pass only the address. Ordinary calls have no ninth slot to read.
+   "lea rdx, [rsp + 0xD0]",
    "call rax",
    "add rsp, 0x88",
    "ret",
@@ -67,11 +83,16 @@ std::arch::global_asm!(
    ".p2align 4",
    ".seh_proc sunbird_elements_forward",
    "sunbird_elements_forward:",
-   // Home space and places four to seven, aligned for the call.
+   // The optional ninth place fits in the final alignment word.
    "sub rsp, 0x48",
    ".seh_stackalloc 0x48",
    ".seh_endprologue",
    "mov rax, rcx",
+   "test r8, r8",
+   "jz 2f",
+   "mov rcx, [r8]",
+   "mov [rsp + 0x40], rcx",
+   "2:",
    "mov rcx, [rdx + 0x20]",
    "mov [rsp + 0x20], rcx",
    "mov rcx, [rdx + 0x28]",
@@ -93,3 +114,21 @@ std::arch::global_asm!(
    "ret",
    ".seh_endproc",
 );
+
+#[test]
+fn svg_preserves_the_ninth_place_alongside_the_registers() {
+   const CALL: Call = Call {
+      x: [1, 2, 3, 4, 5, 6, 7, 8],
+      d: [0.5, 1.5, 2.5, 3.5],
+   };
+   unsafe fn receive(call: Call, slot: *const usize) -> usize {
+      assert_eq!(call, CALL);
+      // SAFETY: the test passes the ninth word below.
+      unsafe { slot.read() }
+   }
+   let receiver = hook!("test SVG", receive, slot);
+   let ninth = usize::MAX;
+   // SAFETY: the receiver reads only the registers and the live ninth word.
+   let answer = unsafe { forward(receiver.detour, &CALL, &raw const ninth) };
+   assert_eq!(answer, ninth);
+}

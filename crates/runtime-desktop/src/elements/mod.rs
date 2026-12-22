@@ -59,10 +59,13 @@ macro_rules! hook {
 /// [`win64::enter`].
 #[cfg(all(windows, target_arch = "x86_64"))]
 macro_rules! hook {
-   ($what:literal, $run:expr) => {{
-      unsafe extern "C-unwind" fn run(call: &$crate::elements::Call) -> usize {
+   ($what:literal, $run:expr $(, $tail:ident)?) => {{
+      unsafe extern "C-unwind" fn run(
+         call: &$crate::elements::Call,
+         $($tail: *const usize,)?
+      ) -> usize {
          // SAFETY: Discord's own call of the hooked function.
-         unsafe { $run(*call) }
+         unsafe { $run(*call $(, $tail)?) }
       }
       #[unsafe(naked)]
       unsafe extern "C" fn detour() {
@@ -859,7 +862,7 @@ impl Call {
    unsafe fn invoke(&self, target: PassFn) -> usize {
       #[cfg(all(windows, target_arch = "x86_64"))]
       // SAFETY: forwarded from the caller.
-      return unsafe { win64::forward(target, self) };
+      return unsafe { win64::forward(target, self, std::ptr::null()) };
       #[cfg(not(all(windows, target_arch = "x86_64")))]
       {
          let Self {
@@ -885,18 +888,22 @@ struct Hook {
 }
 
 impl Hook {
+   /// # Safety
+   /// The hook went in, so its original entry is live.
+   unsafe fn original(&self) -> PassFn {
+      let original = self.original.load(Ordering::Acquire);
+      // SAFETY: the entry was published before the detour could run.
+      unsafe { std::mem::transmute::<*mut c_void, PassFn>(original) }
+   }
+
    /// Runs the original function.
    ///
    /// # Safety
    /// `call` is Discord's own call of it, or has the arguments it takes, and
    /// the hook went in.
    unsafe fn pass(&self, call: &Call) -> usize {
-      let original = self.original.load(Ordering::Acquire);
-      // SAFETY: an entry of the hooked function, which went in before its
-      // detour could run.
-      let original = unsafe { std::mem::transmute::<*mut c_void, PassFn>(original) };
       // SAFETY: forwarded from the caller.
-      unsafe { call.invoke(original) }
+      unsafe { call.invoke(self.original()) }
    }
 
    /// Puts the hook on `target` in or takes it out: whether that changed it.
