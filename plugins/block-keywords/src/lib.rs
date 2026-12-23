@@ -1,6 +1,9 @@
 use std::{
    cell::RefCell,
-   collections::VecDeque,
+   collections::{
+      HashSet,
+      VecDeque,
+   },
 };
 
 use exports::sunbird::plugin::rewrite_handler;
@@ -121,7 +124,9 @@ struct State {
    options:                Options,
    matchers:               Vec<Matcher>,
    last_invalid_signature: String,
-   current_user_id:        Option<u64>,
+   /// Every logged-in account seen via `current_user()` or `READY`, so own
+   /// messages are never dropped when multiple accounts share one client.
+   known_self_ids:         HashSet<u64>,
    own_messages:           VecDeque<u64>,
    _subscriptions:         Vec<Subscription>,
    _response_interceptor:  Option<Interceptor>,
@@ -133,11 +138,15 @@ impl State {
       subscriptions: Vec<Subscription>,
       response_interceptor: Interceptor,
    ) -> Self {
+      let mut known_self_ids = HashSet::new();
+      if let Some(id) = current_user() {
+         known_self_ids.insert(id);
+      }
       let mut state = Self {
          options,
          matchers: Vec::new(),
          last_invalid_signature: String::new(),
-         current_user_id: current_user(),
+         known_self_ids,
          own_messages: VecDeque::new(),
          _subscriptions: subscriptions,
          _response_interceptor: Some(response_interceptor),
@@ -146,11 +155,11 @@ impl State {
       state
    }
 
-   fn resolve_self_id(&mut self) -> Option<u64> {
-      if self.current_user_id.is_none() {
-         self.current_user_id = current_user();
+   fn refresh_self_ids(&mut self) -> bool {
+      if let Some(id) = current_user() {
+         self.known_self_ids.insert(id);
       }
-      self.current_user_id
+      !self.known_self_ids.is_empty()
    }
 
    fn remember_own_message(&mut self, id: u64) {
@@ -223,13 +232,13 @@ impl State {
 
    fn should_block(&mut self, message: &Value) -> bool {
       // Pass messages through until identity is known so own messages are never hidden.
-      let Some(self_id) = self.resolve_self_id() else {
+      if !self.refresh_self_ids() {
          return false;
-      };
+      }
 
       let msg_id = message_id(message);
       match message_author_id(message) {
-         Some(author) if author == self_id => {
+         Some(author) if self.known_self_ids.contains(&author) => {
             if let Some(id) = msg_id {
                self.remember_own_message(id);
             }
@@ -265,10 +274,10 @@ fn log(level: Level, message: &str) {
    log_write(level, &format!("[Block Keywords] {message}"));
 }
 
-fn set_current_user_id(user_id: u64) {
+fn add_self_id(user_id: u64) {
    STATE.with_borrow_mut(|state| {
       if let Some(state) = state.as_mut() {
-         state.current_user_id = Some(user_id);
+         state.known_self_ids.insert(user_id);
       }
    });
 }
@@ -452,7 +461,7 @@ struct BlockKeywords;
    settings: Options,
    grants: [rewrite, discord_write],
    description: "Hides messages containing words or patterns you choose",
-   version: "1.0.4",
+   version: "1.0.5",
    author: "Toxin.Zero",
    restart: true,
 )]
@@ -508,7 +517,7 @@ impl Plugin for BlockKeywords {
          .and_then(|user| user.get("id"))
          .and_then(|id| id.unsigned());
       if let Some(user_id) = user_id {
-         set_current_user_id(user_id);
+         add_self_id(user_id);
       }
    }
 

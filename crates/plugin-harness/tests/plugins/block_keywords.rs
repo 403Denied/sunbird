@@ -40,6 +40,23 @@ scenario!(never_hides_the_accounts_own_message, |app| {
    assert!(app.receive(Event::MessageCreate, &mine).is_some());
 });
 
+scenario!(never_hides_own_messages_across_accounts, |app| {
+   app.setting("blockedWords").text("spoiler");
+   let first = app.me();
+   let second = 42;
+   let stranger = 99;
+
+   // A second account signing in via READY must not hide the first account's
+   // own messages, and switching accounts must keep the new account's sends.
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"42"}}"#);
+   assert!(app.receive(Event::MessageCreate, &Message::new(900).by(first).saying("spoiler")).is_some());
+   assert!(app.receive(Event::MessageCreate, &Message::new(901).by(second).saying("spoiler")).is_some());
+
+   app.accounts(77, false);
+   assert!(app.receive(Event::MessageCreate, &Message::new(902).by(77).saying("spoiler")).is_some());
+   assert!(app.receive(Event::MessageCreate, &Message::new(903).by(stranger).saying("spoiler")).is_none());
+});
+
 scenario!(hides_an_edit_that_adds_a_blocked_word, |app| {
    app.setting("blockedWords").text("spoiler");
 
