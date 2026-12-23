@@ -7,6 +7,7 @@ use phoenix_runtime::{
       Engine,
       Registry,
       checked_icon,
+      messages::cancel_on_error,
    },
    permissions::{
       Permission,
@@ -20,6 +21,7 @@ use rquickjs::{
    Function,
    Object,
    Value,
+   function::Opt,
 };
 
 use crate::{
@@ -228,7 +230,9 @@ pub fn patch_api<'js>(
       "onSend",
       Function::new(
          ctx.clone(),
-         move |ctx: Ctx<'js>, function: Function<'js>| on_send(&ctx, &name, function),
+         move |ctx: Ctx<'js>, function: Function<'js>, options: Opt<Value<'js>>| {
+            on_send(&ctx, &name, function, cancel_on_error(&options)?)
+         },
       )?,
    )?;
    let name = plugin.to_owned();
@@ -333,6 +337,7 @@ fn on_send<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    function: Function<'js>,
+   required: bool,
 ) -> rquickjs::Result<Function<'js>> {
    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -343,7 +348,7 @@ fn on_send<'js>(
    registry
       .interceptors
       .borrow_mut()
-      .push((id, plugin.to_owned(), function));
+      .push((id, plugin.to_owned(), function, required));
    patches::set_interceptors(registry.interceptors.borrow().len());
    drop(registry);
    remover(

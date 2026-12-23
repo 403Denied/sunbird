@@ -1301,6 +1301,14 @@ declare namespace Phoenix {
     responseType?: string;
   }
 
+  /// What happens to a message or request whose hook fails.
+  interface FailureOptions {
+    /// Cancels it when the hook throws, rejects or runs out of time, for a hook that must not be
+    /// skipped, such as one that encrypts. Off by default, so it goes on unchanged. `onSend` does
+    /// not wait for a promise, so there one counts as a failure.
+    cancelOnError?: boolean;
+  }
+
   interface RequestFilter {
     /// Case-insensitive HTTP method filter (e.g. `"POST"`), checked in Rust.
     method?: string;
@@ -1358,14 +1366,15 @@ declare namespace Phoenix {
     /// segment or escaped slash, and never leads to `/auth/` or `/oauth2/`; a path that breaks
     /// these is logged and ignored. Later hooks see the new path, though which hooks run was
     /// decided by the old one, and `onResponse` hooks see the old one.
-    /// On desktop the result may be a Promise: the request waits for it (without holding a
-    /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
-    /// it. Mobile sends the request on unchanged while a Promise is pending. No hook sees
+    /// The result may be a Promise: the request waits for it up to 60s and is dropped after that.
+    /// On desktop the client's later messages queue behind it, and mobile holds up to 64 requests
+    /// at once and sends any more on unchanged unless `cancelOnError` is set. No hook sees
     /// requests that carry passwords, MFA codes or login tokens, like `/auth/*`, `/mfa/*` and a
     /// password change.
     onRequest(
       filter: RequestFilter,
-      handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
+      handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>,
+      options?: FailureOptions
     ): Remover;
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
@@ -1419,7 +1428,10 @@ declare namespace Phoenix {
     deleteLocal(channelId: string, id: string): boolean;
     /// Runs before a message from the message box is sent, after any slash command. Return a
     /// string to send that instead, `false` to cancel, or nothing to leave it.
-    onSend(interceptor: (text: string, ctx: UiContext) => string | false | void): Remover;
+    onSend(
+      interceptor: (text: string, ctx: UiContext) => string | false | void,
+      options?: FailureOptions
+    ): Remover;
     /// Runs when a custom emoji is pressed in the emoji picker under the message box (not the
     /// reaction picker), with its id. Return text to add to the end of the message box instead of
     /// what Phoenix would do (insert it, or show a Nitro ad for a locked one), or nothing to leave

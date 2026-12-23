@@ -384,8 +384,9 @@ pub struct Registry<'js> {
    /// The plugin, resolve and reject of each promise a worker thread will
    /// settle, by id.
    pending:            RefCell<HashMap<u64, (String, Function<'js>, Function<'js>)>>,
-   /// `phoenix.discord.onRequest` interceptors, by id.
-   request_hooks:      RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// `phoenix.discord.onRequest` interceptors, by id, and whether the request
+   /// is dropped when the interceptor fails.
+   request_hooks:      RefCell<HashMap<u64, (String, Function<'js>, bool)>>,
    /// `phoenix.discord.onResponse` interceptors, by id.
    response_hooks:     RefCell<HashMap<u64, (String, Function<'js>)>>,
    gateway_send_hooks: RefCell<HashMap<u64, (String, Function<'js>)>>,
@@ -393,8 +394,9 @@ pub struct Registry<'js> {
    /// plugin name.
    granted:            RefCell<HashMap<String, Arc<Permissions>>>,
    seen:               RefCell<SeenUrls>,
-   /// `phoenix.messages.onSend` interceptors in registration order, by id.
-   pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.messages.onSend` interceptors in registration order, by id, and
+   /// whether the message is cancelled when the interceptor fails.
+   pub interceptors:   RefCell<Vec<(u64, String, Function<'js>, bool)>>,
 }
 
 // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
@@ -712,7 +714,7 @@ impl Engine {
          registry
             .request_hooks
             .borrow_mut()
-            .retain(|_, (plugin, _)| plugin != name);
+            .retain(|_, (plugin, ..)| plugin != name);
          discord::forget_request_hooks(name);
          crate::native::unload(name);
          registry
@@ -728,7 +730,7 @@ impl Engine {
          registry
             .interceptors
             .borrow_mut()
-            .retain(|(_, plugin, _)| plugin != name);
+            .retain(|(_, plugin, ..)| plugin != name);
          if let Some(platform) = crate::platform() {
             platform.unload(&ctx, name);
          }

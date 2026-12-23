@@ -7,6 +7,7 @@ use rquickjs::{
    Function,
    Object,
    Value,
+   function::Opt,
 };
 use serde_json::value::RawValue;
 
@@ -78,6 +79,13 @@ pub fn messages_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
    Ok(messages)
 }
 
+/// Whether a hook registered with `options` stops what it could not handle.
+pub fn cancel_on_error(options: &Opt<Value<'_>>) -> rquickjs::Result<bool> {
+   let options = options.0.as_ref().and_then(Value::as_object);
+   let set = options.map(|options| options.get::<_, Option<bool>>("cancelOnError"));
+   Ok(set.transpose()?.flatten().unwrap_or(false))
+}
+
 /// The context `onSend` hooks and commands get for a message to `channel_id`.
 pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<Object<'js>> {
    let argument = Object::new(ctx.clone())?;
@@ -98,7 +106,7 @@ pub fn send_context<'js>(ctx: &Ctx<'js>, channel_id: &str) -> rquickjs::Result<O
 }
 
 /// `text` after every `phoenix.messages.onSend` hook, or `None` when one
-/// cancels the send.
+/// cancels the send or one registered with `cancelOnError` fails.
 #[must_use]
 pub fn intercept_text(ctx: &Ctx<'_>, channel_id: &str, text: String) -> Option<String> {
    apply_send_hooks(ctx, text, || send_context(ctx, channel_id))
@@ -114,7 +122,7 @@ pub fn apply_send_hooks<'js>(
          .interceptors
          .borrow()
          .iter()
-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
+         .map(|(_, plugin, function, required)| (plugin.clone(), function.clone(), *required))
          .collect::<Vec<_>>()
    });
    if interceptors.is_empty() {
@@ -122,20 +130,61 @@ pub fn apply_send_hooks<'js>(
    }
    let argument = context().ok()?;
    let mut value = text;
-   for (plugin, function) in interceptors {
+   for (plugin, function, required) in interceptors {
       restart_budget(ctx);
       match function
          .call::<_, Value<'_>>((value.clone(), argument.clone()))
          .catch(ctx)
       {
          Ok(result) if result.as_bool() == Some(false) => return None,
+         // The send does not wait, so what the hook means to do is not known.
+         Ok(result) if required && result.is_promise() => {
+            log::error!("[{plugin}] onSend: a hook with cancelOnError returned a promise");
+            return None;
+         },
          Ok(result) => {
             if let Some(text) = result.as_string().and_then(|text| text.to_string().ok()) {
                value = text;
             }
          },
-         Err(err) => log::error!("[{plugin}] onSend: {err}"),
+         Err(err) => {
+            log::error!("[{plugin}] onSend: {err}");
+            if required {
+               return None;
+            }
+         },
       }
    }
    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_sigs::registry::GatewayRegistry;
+
+   use super::*;
+   use crate::js::Engine;
+
+   #[test]
+   fn a_failed_hook_cancels_the_send_only_when_it_asked_to() {
+      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      let sent = |code: &str, required: bool| {
+         engine.with(|ctx| {
+            let hook = ctx.eval::<Function<'_>, _>(code).unwrap();
+            let registry = ctx.userdata::<Registry<'_>>().unwrap();
+            *registry.interceptors.borrow_mut() = vec![(0, "test".to_owned(), hook, required)];
+            drop(registry);
+            intercept_text(&ctx, "1", "hello".to_owned())
+         })
+      };
+      let throws = "(() => { throw new Error('boom'); })";
+      let spins = "(() => { for (;;) {} })";
+      let rewrites = "((text) => `${text}!`)";
+      assert_eq!(sent(throws, false).as_deref(), Some("hello"));
+      assert_eq!(sent(throws, true), None);
+      assert_eq!(sent(spins, true), None);
+      assert_eq!(sent("(async () => 'late')", false).as_deref(), Some("hello"));
+      assert_eq!(sent("(async () => 'late')", true), None);
+      assert_eq!(sent(rewrites, true).as_deref(), Some("hello!"));
+   }
 }

@@ -750,7 +750,7 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       Some((Observed::Later(later), sent)) => {
          match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
             Ok(future) => return future,
-            Err(sent) => with_sent(RequestAction::Pass, sent),
+            Err((action, sent)) => with_sent(action, sent),
          }
       },
    };
@@ -913,8 +913,8 @@ mod deferred {
    };
 
    /// Moves `req` into a future that waits for `later`, or hands `sent`
-   /// back when responses aren't hooked, since a pending result needs their
-   /// layout.
+   /// back with the action to take now when responses aren't hooked, since a
+   /// pending result needs their layout.
    ///
    /// # Safety
    ///
@@ -924,16 +924,16 @@ mod deferred {
       req: *mut c_void,
       later: Later,
       sent: Option<Vec<u8>>,
-   ) -> Result<RawPinnedFuture, Option<Vec<u8>>> {
+   ) -> Result<RawPinnedFuture, (RequestAction, Option<Vec<u8>>)> {
       let Some(installed) = INSTALLED.get() else {
-         return Err(sent);
+         return Err((later.ended(), sent));
       };
       let vtable: *const c_void = match installed.poll {
          Some(Poll::Buffered(_)) => (&raw const BUFFERED).cast(),
          Some(Poll::Streamed { .. }) => (&raw const STREAMED).cast(),
          None => {
             log::warn!("onRequest: responses aren't hooked, so a hook that waits is skipped");
-            return Err(sent);
+            return Err((later.ended(), sent));
          },
       };
       let size = installed.request.size;

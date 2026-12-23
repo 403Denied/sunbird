@@ -361,6 +361,12 @@ impl Verdict {
       }
    }
 
+   /// Whether the request is dropped where nothing can wait for the hooks,
+   /// instead of sent as it was.
+   pub(crate) fn drop_unless_settled(&self, needed: bool) {
+      self.lock().expired = needed.then_some(RequestAction::Drop);
+   }
+
    /// Settles the action, unless it already is.
    pub fn settle(&self, action: RequestAction) {
       let mut slot = self.lock();
@@ -395,8 +401,14 @@ impl Verdict {
          (slot, _) = ready
             .wait_timeout_while(slot, wait, |slot| !slot.settled)
             .unwrap_or_else(PoisonError::into_inner);
+         let unanswered = !slot.settled && matches!(slot.expired, Some(RequestAction::Drop));
          slot.settled = true;
-         return Some(slot.action.take().unwrap_or(RequestAction::Pass));
+         let action = slot.action.take().unwrap_or(RequestAction::Pass);
+         return Some(if unanswered {
+            RequestAction::Drop
+         } else {
+            action
+         });
       }
       slot.action.take()
    }
@@ -468,7 +480,7 @@ fn expire_pending() {
       queue.pop_front();
       drop(queue);
       let expired = verdict.lock().expired.take();
-      if let Some(expired) = expired {
+      if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
          log::warn!("onRequest: a held request waited over 60s, sending it as it was");
          verdict.settle(expired);
       } else {
@@ -1225,7 +1237,108 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
 
 #[cfg(test)]
 mod tests {
+   use rquickjs::{
+      CatchResultExt,
+      Function,
+   };
+
    use super::*;
+   use crate::permissions::Permissions;
+
+   #[test]
+   fn a_failed_request_hook_drops_the_request_only_when_it_asked_to() {
+      let engine =
+         crate::js::Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      let verdict = |handler: &str, options: &str| {
+         let path = "/cancel-on-error";
+         let code = format!("(discord) => discord.onRequest({{ pathPrefix: '{path}' }}, {handler}, {options})");
+         engine.with(|ctx| {
+            let console = Arc::new(Permissions::Console);
+            let discord = crate::js::http::discord_object(&ctx, "test", &console).unwrap();
+            ctx.eval::<Function<'_>, _>(code)
+               .and_then(|register| register.call::<_, Function<'_>>((discord,)))
+               .catch(&ctx)
+               .unwrap();
+         });
+         let matched = matching_request_hooks("POST", path);
+         let verdict = Arc::new(Verdict::default());
+         engine.intercept_request(&matched, "POST", path, b"{}", &verdict);
+         forget_request_hooks("test");
+         verdict.answer(Duration::ZERO)
+      };
+      let throws = "() => { throw new Error('boom'); }";
+      let rejects = "() => Promise.reject(new Error('boom'))";
+      for fails in [throws, rejects] {
+         assert!(matches!(verdict(fails, "undefined"), Some(RequestAction::Pass)));
+         assert!(matches!(
+            verdict(fails, "{ cancelOnError: true }"),
+            Some(RequestAction::Drop)
+         ));
+      }
+      assert!(matches!(
+         verdict("() => {}", "{ cancelOnError: true }"),
+         Some(RequestAction::Pass)
+      ));
+   }
+
+   #[test]
+   fn a_request_nothing_can_wait_on_goes_out_unless_its_hook_is_required() {
+      let ended = |required: bool| {
+         let verdict = Arc::new(Verdict::default());
+         verdict.drop_unless_settled(required);
+         Later::held(verdict).ended()
+      };
+      assert!(matches!(ended(false), RequestAction::Pass));
+      assert!(matches!(ended(true), RequestAction::Drop));
+   }
+
+   #[test]
+   fn a_pending_hook_does_not_let_a_required_one_be_skipped() {
+      let engine =
+         crate::js::Engine::new(&phoenix_sigs::registry::GatewayRegistry::default()).unwrap();
+      let path = "/pending-hooks";
+      let ended = |hooks: &str| {
+         let code = format!(
+            "(discord) => {{ const required = {{ cancelOnError: true }};
+             const never = new Promise(() => {{}}), pending = () => never;
+             for (const [hook, options] of {hooks})
+               discord.onRequest({{ pathPrefix: '{path}' }}, hook, options); }}"
+         );
+         engine.with(|ctx| {
+            let console = Arc::new(Permissions::Console);
+            let discord = crate::js::http::discord_object(&ctx, "pending", &console).unwrap();
+            ctx.eval::<Function<'_>, _>(code)
+               .and_then(|register| register.call::<_, ()>((discord,)))
+               .catch(&ctx)
+               .unwrap();
+         });
+         let matched = matching_request_hooks("POST", path);
+         let verdict = Arc::new(Verdict::default());
+         engine.intercept_request(&matched, "POST", path, b"{}", &verdict);
+         forget_request_hooks("pending");
+         Later::held(verdict).ended()
+      };
+      let behind = ended("[[pending], [() => {}, required]]");
+      assert!(matches!(behind, RequestAction::Drop));
+      let collected = ended("[[() => new Promise(() => {}), required]]");
+      assert!(matches!(collected, RequestAction::Drop));
+      let done = ended("[[() => Promise.resolve(), required], [pending]]");
+      assert!(matches!(done, RequestAction::Pass));
+   }
+
+   #[test]
+   fn a_preview_cancels_what_a_required_hook_never_settled() {
+      let verdict = Verdict {
+         preview: Some(Condvar::new()),
+         ..Verdict::default()
+      };
+      verdict.before_promise(b"first");
+      verdict.drop_unless_settled(true);
+      assert!(matches!(
+         verdict.answer(Duration::ZERO),
+         Some(RequestAction::Drop)
+      ));
+   }
 
    #[test]
    fn a_preview_keeps_the_first_rewrite_if_a_later_hook_times_out() {
