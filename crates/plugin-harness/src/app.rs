@@ -3041,6 +3041,20 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
 ///
 /// For the same reasons as [`run`].
 pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&App)) {
+   run_with_settings(test, storage, &[], body);
+}
+
+/// Like [`run_with_storage`], with the user's choices in place before migration.
+///
+/// # Panics
+///
+/// For the same reasons as [`run`].
+pub fn run_with_settings(
+   test: &str,
+   storage: Option<&str>,
+   settings: &[(&str, Chosen)],
+   body: impl FnOnce(&App),
+) {
    // Without the test binary's own crate name, as the test harness spells it.
    let test = test.split_once("::").map_or(test, |(_, rest)| rest);
    let plugin = test
@@ -3051,7 +3065,7 @@ pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&Ap
 
    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
-      let session = Session::start_with_storage(&paths, host, &plugin, storage)
+      let session = Session::start_with_storage(&paths, host, &plugin, storage, settings)
          .unwrap_or_else(|err| panic!("{err}"));
       match session.state().unwrap_or_else(|err| panic!("{err}")) {
          PluginState::Unsupported { .. } => {},

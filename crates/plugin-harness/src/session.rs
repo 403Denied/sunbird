@@ -123,7 +123,7 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
-      Self::start_with_storage(paths, host, name, None)
+      Self::start_with_storage(paths, host, name, None, &[])
    }
 
    pub(crate) fn start_with_storage(
@@ -131,6 +131,7 @@ impl Session {
       host: Host,
       name: &str,
       storage: Option<&str>,
+      settings: &[(&str, phoenix_runtime::Chosen)],
    ) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
@@ -143,7 +144,13 @@ impl Session {
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
       let (receive, taken, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
-      let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
+      // Windows may retain a mapped component or database until the process exits.
+      // A reused PID must never make a later scenario inherit those files.
+      let stamp = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap_or_default()
+         .as_nanos();
+      let files = env::temp_dir().join(format!("sunbird-harness-{}-{stamp}", std::process::id()));
       let home = files.join("sunbird");
       // The runtime looks for the account's cache before it asks the platform.
       let store = files.join("store").join(ACCOUNT.to_string());
@@ -156,6 +163,13 @@ impl Session {
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
+      if !settings.is_empty() {
+         let settings = settings.iter().cloned().collect::<std::collections::BTreeMap<_, _>>();
+         let choices = serde_json::json!({"settings": { (name): settings }});
+         fs::create_dir_all(&home).map_err(made)?;
+         let path = home.join("plugins.json");
+         fs::write(&path, choices.to_string()).map_err(|source| Error::Io { path, source })?;
+      }
       if let Some(storage) = storage {
          let dir = home.join("storage");
          let path = dir.join(format!("{name}.json"));

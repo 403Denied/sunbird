@@ -1,0 +1,30 @@
+package sunbird:plugin@0.1.0;
+
+/// Private SQLite storage. The host selects the file and runs SQL on an I/O worker.
+/// Each statement has one SQL command and positional parameters bound to ? slots.
+interface database {
+   variant value {
+      null,
+      integer(s64),
+      real(f64),
+      text(string),
+      blob(list<u8>),
+   }
+
+   record statement {
+      sql: string,
+      args: list<value>,
+   }
+
+   record rows {
+      columns: list<string>,
+      rows: list<list<value>>,
+   }
+
+   /// One read-only query. Page larger results with LIMIT and a key.
+   query: async func(sql: string, args: list<value>) -> result<rows, string>;
+   /// Run one write or schema change and return its affected row count.
+   execute: async func(sql: string, args: list<value>) -> result<u64, string>;
+   /// All writes commit together. Any error rolls back the entire batch.
+   transaction: async func(statements: list<statement>) -> result<_, string>;
+}

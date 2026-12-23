@@ -41,6 +41,7 @@ pub use app::{
    User,
    UserAction,
    run,
+   run_with_settings,
    run_with_storage,
 };
 pub use discord::Device;
@@ -87,12 +88,16 @@ macro_rules! scenario {
    ($name:ident, | $app:ident | $body:block) => {
       $crate::scenario!($name, storage = None, |$app| $body);
    };
-   ($name:ident,storage = $storage:expr, | $app:ident | $body:block) => {
+   ($name:ident, storage = $storage:expr, | $app:ident | $body:block) => {
+      $crate::scenario!($name, storage = $storage, settings = &[], |$app| $body);
+   };
+   ($name:ident, storage = $storage:expr, settings = $settings:expr, | $app:ident | $body:block) => {
       #[test]
       fn $name() {
-         $crate::run_with_storage(
+         $crate::run_with_settings(
             concat!(module_path!(), "::", stringify!($name)),
             $storage,
+            $settings,
             |$app: &$crate::App| $body,
          );
       }
