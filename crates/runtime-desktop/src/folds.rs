@@ -71,7 +71,27 @@ type RowFn = unsafe extern "C" fn(
 ) -> *mut c_void;
 type LabelFn = unsafe extern "C" fn(*mut Label, u8, usize, *const c_void, usize) -> *mut Label;
 
-type MessagesFn = unsafe extern "C" fn(*const c_void, *const c_void) -> *mut u64;
+/// Two-register return (`RAX:RDX` on x86-64). Builds through 101321 return
+/// only `list` in `RAX`; 101652+ returns `Option<&dyn Any>` as `(list, vtable)`
+/// in `RAX:RDX`, with a null `list` for `None`. `owner` stays `MaybeUninit`
+/// because single-pointer builds and `None` returns leave `RDX` unspecified.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Messages {
+   list:  *mut u64,
+   owner: std::mem::MaybeUninit<*const c_void>,
+}
+
+/// Forwarded as three register-sized `MaybeUninit<usize>` words with the Rust
+/// ABI so 2-argument builds keep all 64 bits of their second pointer argument
+/// intact (with an unspecified third register) while 3-argument builds
+/// (`store`, `key`, `index`) keep all three arguments and the `RAX:RDX` return
+/// pair intact on Windows and Linux x86-64.
+type MessagesFn = unsafe fn(
+   std::mem::MaybeUninit<usize>,
+   std::mem::MaybeUninit<usize>,
+   std::mem::MaybeUninit<usize>,
+) -> Messages;
 
 /// How many entries [`TOLD`] and [`NATIVE`] hold before they start over, which
 /// costs a layout or a label until the next one.
@@ -208,23 +228,28 @@ fn change(with: impl FnOnce(&mut Vec<Fold>)) {
    crate::accessories::invalidate_discord_windows();
 }
 
-unsafe extern "C" fn messages(entity: *const c_void, app: *const c_void) -> *mut u64 {
+unsafe fn messages(
+   arg0: std::mem::MaybeUninit<usize>,
+   arg1: std::mem::MaybeUninit<usize>,
+   arg2: std::mem::MaybeUninit<usize>,
+) -> Messages {
    // SAFETY: forwards Discord's arguments.
-   let messages = unsafe { (MESSAGES.wait())(entity, app) };
+   let messages = unsafe { (MESSAGES.wait())(arg0, arg1, arg2) };
    let changes = CHANGES.load(Ordering::Acquire);
    if changes > 0
+      && !messages.list.is_null()
       && let Some(found) = FOUND.get()
       && TOLD.with_borrow_mut(|told| {
          if told.len() >= MAX_KEPT {
             told.clear();
          }
-         told.insert(messages.addr(), changes)
+         told.insert(messages.list.addr(), changes)
       }) != Some(changes)
    {
       // SAFETY: Discord's own messages, whose revision the locator read off
       // this call, and which only this thread touches.
       unsafe {
-         let revision = messages.byte_add(found.revision);
+         let revision = messages.list.byte_add(found.revision);
          revision.write_unaligned(revision.read_unaligned().wrapping_add(1));
       }
    }
