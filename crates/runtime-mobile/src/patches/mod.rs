@@ -659,8 +659,22 @@ pub fn remove(id: ContributionId) {
 pub fn update(id: ContributionId, place: Option<Place>) {
    let mut state = patches();
    if let Some(place) = place {
-      if state.pending.insert((id, place.clone())) {
-         queue(Job::Evaluate(id, place));
+      // The message may be one whose row names it nowhere.
+      let near = state
+         .slots
+         .iter()
+         .filter(|slot| {
+            slot.kind == SlotKind::Target(Target::Content)
+               && matches!(slot.place, Place::MessageNear { .. })
+         })
+         .map(|slot| slot.place.clone())
+         .collect::<Vec<_>>();
+      for place in std::iter::once(place).chain(near) {
+         if state.pending.insert((id, place.clone())) {
+            queue(Job::Evaluate(id, place));
+         } else {
+            state.stale.insert((id, place));
+         }
       }
       return;
    }

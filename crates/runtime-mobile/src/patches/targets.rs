@@ -25,6 +25,7 @@ use crate::patches::{
       MessagePart,
       message_part,
    },
+   events::row_place,
    menu::SheetBody,
    profile::profile_avatar,
    tabs,
@@ -113,7 +114,10 @@ impl Target {
       match self {
          Self::Header => aid == aids::SEARCH_ENTRY,
          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
-         Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
+         // A message without text has no content node, so its row stands in.
+         Self::Content => {
+            matches!(message_part(aid), Some((MessagePart::Content, _))) || aid == aids::MESSAGE_ROW
+         },
          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
          Self::Mark => {
             matches!(
@@ -148,6 +152,7 @@ impl Target {
                place:  Place::Screen,
             })
          },
+         Self::Content if aid == aids::MESSAGE_ROW => place_without_text(mirror, id),
          Self::Content => {
             Some(Placement {
                parent: id,
@@ -1096,6 +1101,55 @@ fn decoration(rendered: &Rendered, text: bool) -> Option<Draft> {
       })
       .collect();
    Some(row)
+}
+
+/// Where the lines under a message's text go in message row `row` when the
+/// message has none: under its header, or first in a row without one. `None`
+/// when the row has text to hang them on.
+fn place_without_text(mirror: &Mirror, row: i32) -> Option<Placement> {
+   const DEPTH: usize = 8;
+   let part = |wanted| {
+      mirror.find_down(
+         row,
+         &|aid| message_part(aid).is_some_and(|(part, _)| part == wanted),
+         DEPTH,
+      )
+   };
+   if part(MessagePart::Content).is_some() {
+      return None;
+   }
+   if let Some(timestamp) = part(MessagePart::Timestamp) {
+      // column > [header > [name, timestamp], media]
+      let header = mirror.parent(timestamp)?;
+      let column = mirror.parent(header)?;
+      let (_, id) = message_part(mirror.accessibility_id(timestamp)?)?;
+      return Some(Placement {
+         parent: column,
+         before: mirror
+            .kids(column)
+            .iter()
+            .copied()
+            .skip_while(|kid| *kid != header)
+            .nth(1),
+         place:  Place::Message(id.to_owned()),
+      });
+   }
+   // row > [flash, line > [gutter, column > [media]]]
+   let list = mirror.parent(row)?;
+   let place = row_place(mirror, list, mirror.row_index(list, row)?)?;
+   let plain =
+      |id: i32| mirror.kind(id) == Some(&ViewKind::View) && mirror.accessibility_id(id).is_none();
+   let line = mirror.kids(row).iter().copied().find(|kid| plain(*kid))?;
+   let [gutter, column] = *mirror.kids(line) else {
+      return None;
+   };
+   (plain(gutter) && mirror.kids(gutter).is_empty() && plain(column)).then(|| {
+      Placement {
+         parent: column,
+         before: mirror.kids(column).first().copied(),
+         place,
+      }
+   })
 }
 
 /// Where a message's mark goes for the anchor `id`: after its timestamp, or

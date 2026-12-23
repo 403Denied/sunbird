@@ -269,6 +269,7 @@ impl Patches {
             &mut touched,
          );
          extra_deletes.extend(self.replace_names(&ops, &mut mine, &mut touched));
+         extra_deletes.extend(self.settle_textless(&ops, &mut mine, &mut touched));
       }
 
       let composer_slash = self

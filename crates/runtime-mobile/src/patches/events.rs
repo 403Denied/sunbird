@@ -6,6 +6,7 @@ use phoenix_runtime::PageEvent;
 use phoenix_ui_mobile::{
    Prop,
    inspect::WireJson,
+   mirror::Mirror,
    prop,
 };
 use phoenix_wire::{
@@ -263,7 +264,7 @@ impl Patches {
       let message_id = payload
          .field(Prop::INDEX.key())
          .and_then(Value::as_i32)
-         .and_then(|index| self.row_message(node, index));
+         .and_then(|index| row_message(&self.mirror, node, index));
       let clicked = double_tap::clicks(event) && message_id.is_some();
       if !hooked && !clicked {
          return false;
@@ -472,15 +473,6 @@ impl Patches {
       (submit || send).then_some(input)
    }
 
-   /// The message id in row `index` of list `node`.
-   fn row_message(&self, node: i32, index: i32) -> Option<String> {
-      let row = self.mirror.row(node, index)?;
-      let hit = self
-         .mirror
-         .find_down(row, &|aid| message_id(aid).is_some(), 8)?;
-      message_id(self.mirror.accessibility_id(hit)?).map(str::to_owned)
-   }
-
    /// The channel, server or message in row `index` of list `node`.
    fn held_row(&self, node: i32, index: i32) -> Option<Place> {
       let row = self.mirror.row(node, index)?;
@@ -549,39 +541,51 @@ impl Patches {
       None
    }
 
-   /// The message in row `index` of list `node`. A row without a message id
-   /// is placed by the nearest row that has one, counting message rows only.
+   /// [`row_place`] in this tree.
    pub fn row_place(&self, node: i32, index: i32) -> Option<Place> {
-      const NEAR_ROWS: i32 = 12;
-      if let Some(id) = self.row_message(node, index) {
-         return Some(Place::Message(id));
-      }
-      let message_row = |at: i32| {
-         let row = self.mirror.row(node, at)?;
-         Some(self.mirror.accessibility_id(row) == Some(aids::MESSAGE_ROW))
-      };
-      if message_row(index) != Some(true) {
-         return None;
-      }
-      for direction in [-1, 1] {
-         let mut offset = 0;
-         for step in 1..=NEAR_ROWS {
-            let other = index + direction * step;
-            match message_row(other) {
-               None => break,
-               Some(false) => continue,
-               Some(true) => offset += 1,
-            }
-            if let Some(anchor) = self.row_message(node, other) {
-               return Some(Place::MessageNear {
-                  anchor,
-                  offset: -direction * offset,
-               });
-            }
+      row_place(&self.mirror, node, index)
+   }
+}
+
+/// The message id in row `index` of list `node`.
+fn row_message(mirror: &Mirror, node: i32, index: i32) -> Option<String> {
+   let row = mirror.row(node, index)?;
+   let hit = mirror.find_down(row, &|aid| message_id(aid).is_some(), 8)?;
+   message_id(mirror.accessibility_id(hit)?).map(str::to_owned)
+}
+
+/// The message in row `index` of list `node`. A row without a message id
+/// is placed by the nearest row that has one, counting message rows only.
+pub fn row_place(mirror: &Mirror, node: i32, index: i32) -> Option<Place> {
+   const NEAR_ROWS: i32 = 12;
+   if let Some(id) = row_message(mirror, node, index) {
+      return Some(Place::Message(id));
+   }
+   let message_row = |at: i32| {
+      let row = mirror.row(node, at)?;
+      Some(mirror.accessibility_id(row) == Some(aids::MESSAGE_ROW))
+   };
+   if message_row(index) != Some(true) {
+      return None;
+   }
+   for direction in [-1, 1] {
+      let mut offset = 0;
+      for step in 1..=NEAR_ROWS {
+         let other = index + direction * step;
+         match message_row(other) {
+            None => break,
+            Some(false) => continue,
+            Some(true) => offset += 1,
+         }
+         if let Some(anchor) = row_message(mirror, node, other) {
+            return Some(Place::MessageNear {
+               anchor,
+               offset: -direction * offset,
+            });
          }
       }
-      None
    }
+   None
 }
 
 #[cfg(test)]

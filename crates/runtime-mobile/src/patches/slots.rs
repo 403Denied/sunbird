@@ -6,6 +6,7 @@ use phoenix_ui_mobile::{
    Op,
    Prop,
    ViewKind,
+   get_prop,
    prop,
 };
 use phoenix_wire::Value;
@@ -22,6 +23,7 @@ use crate::patches::{
    Slot,
    SlotKind,
    aids::{
+      self,
       MessagePart,
       message_part,
    },
@@ -182,6 +184,21 @@ impl Patches {
             .collect::<Vec<_>>();
          self.results.retain(|(row, _), _| !rows.contains(row));
       }
+      if target == Target::Content && matches!(placement.place, Place::MessageNear { .. }) {
+         // Another message may have been that far from the anchor.
+         self
+            .results
+            .retain(|(_, place), _| *place != placement.place);
+         // An answer still on its way is about that one too, so it is asked for
+         // again once it comes.
+         let asked = self
+            .pending
+            .iter()
+            .filter(|(_, place)| *place == placement.place)
+            .cloned()
+            .collect::<Vec<_>>();
+         self.stale.extend(asked);
+      }
       // In a menu of one group both slots go before it, the earlier one first.
       let index = if target == Target::ChannelActionTop {
          0
@@ -201,13 +218,92 @@ impl Patches {
       Some(placement.parent)
    }
 
-   /// Asks the plugins again whether `target`'s conditional rows show at
-   /// `place`. What they said last stays drawn until they answer.
+   /// Keeps the lines of messages without text where they belong after the
+   /// batch `ops`: off a row that has text by now, on one that lost it, and
+   /// about the message the row is for. Returns the plugin nodes to delete.
+   pub fn settle_textless(
+      &mut self,
+      ops: &[Op],
+      out: &mut Vec<Op>,
+      touched: &mut HashSet<i32>,
+   ) -> Vec<i32> {
+      // An update moves no node, but a list that reuses a row for another
+      // message changes the ids in it.
+      let changes = |op: &Op| {
+         match op {
+            Op::Update { props, .. } => get_prop(props, Prop::ACCESSIBILITY_ID).is_some(),
+            _ => true,
+         }
+      };
+      let new_ids = ops.iter().any(|op| {
+         match op {
+            Op::Create { props, .. } | Op::Update { props, .. } => {
+               get_prop(props, Prop::ACCESSIBILITY_ID).is_some()
+            },
+            Op::Delete { .. } => true,
+            _ => false,
+         }
+      });
+      if !ops.iter().any(changes)
+         || !self
+            .contributions
+            .iter()
+            .any(|contribution| contribution.target == Target::Content)
+      {
+         return Vec::new();
+      }
+      let rows = self
+         .anchors
+         .get(&Target::Content)
+         .into_iter()
+         .flatten()
+         .copied()
+         .filter(|id| self.mirror.accessibility_id(*id) == Some(aids::MESSAGE_ROW))
+         .collect::<Vec<_>>();
+      let mut deletes = Vec::new();
+      for row in rows {
+         let placement = Target::Content.place(&self.mirror, row, aids::MESSAGE_ROW, &self.seen);
+         let held = self
+            .slots
+            .iter()
+            .position(|slot| slot.anchor == row && slot.kind == SlotKind::Target(Target::Content));
+         if let Some(index) = held {
+            let slot = &mut self.slots[index];
+            if let Some(placement) = &placement
+               && placement.parent == slot.parent
+               && placement.place == slot.place
+            {
+               slot.before = placement.before.map_or(Before::End, Before::Node);
+               // With other ids around it, the same distance may lead to
+               // another message.
+               if new_ids && matches!(placement.place, Place::MessageNear { .. }) {
+                  self.ask_again(Target::Content, &placement.place);
+               }
+               continue;
+            }
+            let (orphans, parents) = self
+               .retire(|slot| slot.anchor == row && slot.kind == SlotKind::Target(Target::Content));
+            deletes.extend(orphans);
+            touched.extend(parents);
+         }
+         if placement.is_some() {
+            touched.extend(self.place(Target::Content, row, out));
+         }
+      }
+      deletes
+   }
+
+   /// Asks the plugins again what `target` draws at `place`, or whether its
+   /// conditional rows show there. What they said last stays drawn until they
+   /// answer.
    fn ask_again(&mut self, target: Target, place: &Place) {
       let known = self
          .contributions
          .iter()
-         .filter(|contribution| contribution.target == target.drawn_by() && contribution.conditional)
+         .filter(|contribution| {
+            contribution.target == target.drawn_by()
+               && (target.evaluates() || contribution.conditional)
+         })
          .map(|contribution| (contribution.id, place.clone()))
          .collect::<Vec<_>>();
       for key in known {
@@ -460,10 +556,12 @@ impl Patches {
                queue(Job::Evaluate(key.0, key.1));
                return Vec::new();
             }
-            // What it said last stands, and the next opening asks again.
+            // What it said last stands, and the next opening asks again. At a
+            // distance, that may have been about another message.
             self
                .results
                .get(&key)
+               .filter(|_| !matches!(key.1, Place::MessageNear { .. }))
                .cloned()
                .unwrap_or(Outcome::Text(None))
          },
@@ -483,6 +581,11 @@ impl Patches {
       };
       if again && self.pending.insert(key.clone()) {
          queue(Job::Evaluate(key.0, key.1.clone()));
+      }
+      // This may be about the message that was that far before, so what is
+      // drawn waits for the next answer.
+      if again && matches!(key.1, Place::MessageNear { .. }) {
+         return Vec::new();
       }
       if self.results.len() >= RESULTS_CAP {
          self.results.clear();
@@ -537,15 +640,16 @@ impl Patches {
 
    fn finish(&self, mut out: Vec<Op>, touched: HashSet<i32>, deletes: Vec<i32>) -> Vec<Op> {
       for parent in touched {
-         // A gutter has no children of its own for the mirror to hold.
-         let gutter = || {
+         // A gutter, and the column of a message with nothing left to show,
+         // have no children of their own for the mirror to hold.
+         let empty = || {
             self.mirror.exists(parent)
-               && self
-                  .slots
-                  .iter()
-                  .any(|slot| slot.parent == parent && slot.kind == SlotKind::Target(Target::Mark))
+               && self.slots.iter().any(|slot| {
+                  slot.parent == parent
+                     && matches!(slot.kind, SlotKind::Target(Target::Mark | Target::Content))
+               })
          };
-         if self.mirror.has_kids(parent) || gutter() {
+         if self.mirror.has_kids(parent) || empty() {
             out.push(Op::Children {
                id:  parent,
                ids: self.merged(parent),
@@ -572,8 +676,6 @@ fn gutter_row() -> Vec<(Prop, Value)> {
 
 #[cfg(test)]
 mod tests {
-   use phoenix_ui_mobile::get_prop;
-
    use super::*;
    use crate::patches::{
       Contribution,
@@ -655,6 +757,191 @@ mod tests {
       // the same once the plugin answers.
       let ops = patches.finish(Vec::new(), HashSet::from([21]), Vec::new());
       assert!(matches!(&ops[..], [Op::Children { id: 21, ids }] if *ids == roots));
+   }
+
+   #[test]
+   fn draws_the_line_of_a_message_without_text() {
+      const FIRST: &str = "100000000000000001";
+      let first = Place::Message(FIRST.to_owned());
+      let second = Place::MessageNear {
+         anchor: FIRST.to_owned(),
+         offset: 1,
+      };
+      let mut patches = Patches {
+         next_id: 1000,
+         ..Patches::default()
+      };
+      let create = |id, aid: &str| {
+         Op::Create {
+            id,
+            kind: ViewKind::View,
+            props: if aid.is_empty() {
+               Vec::new()
+            } else {
+               vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
+            },
+         }
+      };
+      let kids = |id, ids: &[i32]| {
+         Op::Children {
+            id,
+            ids: ids.to_vec(),
+         }
+      };
+      patches.mirror.apply(
+         &[
+            Op::Root { id: 1 },
+            create(1, ""),
+            Op::Create {
+               id:    2,
+               kind:  ViewKind::List,
+               props: vec![(prop!("first"), Value::I32(0))],
+            },
+            // row > [line > [avatar, column > [header > [timestamp], media]]]
+            create(10, aids::MESSAGE_ROW),
+            create(11, ""),
+            create(12, &format!("message.avatar:{FIRST}")),
+            create(13, ""),
+            create(14, ""),
+            create(15, &format!("message.timestamp:{FIRST}")),
+            create(16, ""),
+            // A message under the same header, with nothing left in it:
+            // row > [line > [gutter, column]]
+            create(20, aids::MESSAGE_ROW),
+            create(21, ""),
+            create(22, ""),
+            create(23, ""),
+            kids(14, &[15]),
+            kids(13, &[14, 16]),
+            kids(11, &[12, 13]),
+            kids(10, &[11]),
+            kids(21, &[22, 23]),
+            kids(20, &[21]),
+            kids(2, &[10, 20]),
+            kids(1, &[2]),
+         ],
+         true,
+      );
+      let id = ContributionId::next();
+      patches.contributions.push(Contribution {
+         id,
+         plugin: "hide-media".to_owned(),
+         target: Target::Content,
+         label: String::new(),
+         icon: None,
+         tint: None,
+         danger: false,
+         priority: 0,
+         conditional: false,
+      });
+      patches
+         .anchors
+         .insert(Target::Content, HashSet::from([10, 20]));
+
+      let batch = [kids(1, &[2])];
+      let mut touched = HashSet::new();
+      assert!(
+         patches
+            .settle_textless(&batch, &mut Vec::new(), &mut touched)
+            .is_empty()
+      );
+      assert_eq!(touched, HashSet::from([13, 23]));
+      for (place, column) in [(&first, 13), (&second, 23)] {
+         let ops = patches.evaluated(
+            id,
+            place.clone(),
+            Outcome::Text(Some(Rendered {
+               text:      "Media hidden".to_owned(),
+               color:     None,
+               tint:      None,
+               icons:     Vec::new(),
+               icon_tint: None,
+            })),
+         );
+         assert!(
+            ops.iter()
+               .any(|op| matches!(op, Op::Children { id, .. } if *id == column)),
+            "drawn in {column}"
+         );
+      }
+      // Under the header, ahead of media still shown.
+      assert!(matches!(patches.merged(13)[..], [14, line, 16] if line >= 1000));
+      assert_eq!(patches.merged(23).len(), 1);
+
+      // An unrelated batch leaves both lines alone.
+      touched.clear();
+      assert!(
+         patches
+            .settle_textless(&batch, &mut Vec::new(), &mut touched)
+            .is_empty()
+      );
+      assert!(touched.is_empty());
+
+      // The row is reused for another message, which only its ids tell.
+      const OTHER: &str = "100000000000000009";
+      let reused = [Op::Update {
+         id:    15,
+         props: vec![(
+            Prop::ACCESSIBILITY_ID,
+            Value::Str(format!("message.timestamp:{OTHER}")),
+         )],
+      }];
+      patches.mirror.apply(&reused, true);
+      asked(id, &second);
+      patches.settle_textless(&reused, &mut Vec::new(), &mut touched);
+      let place = |patches: &Patches| {
+         let slot = patches.slots.iter().find(|slot| slot.anchor == 10);
+         slot.map(|slot| slot.place.clone())
+      };
+      assert_eq!(place(&patches), Some(Place::Message(OTHER.to_owned())));
+
+      // The grouped row's place reads the same, but it is asked about anew,
+      // with its line drawn meanwhile.
+      assert_eq!(asked(id, &second), 1);
+      assert_eq!(patches.merged(23).len(), 1);
+      assert!(patches.results.contains_key(&(id, second.clone())));
+
+      // An answer on its way may be about the message before, so it draws
+      // nothing and the row is asked about once more when it comes.
+      patches.settle_textless(&reused, &mut Vec::new(), &mut touched);
+      assert_eq!(asked(id, &second), 0);
+      patches.evaluated(id, second.clone(), Outcome::Text(None));
+      assert_eq!(asked(id, &second), 1);
+      assert_eq!(patches.merged(23).len(), 1);
+
+      // A plugin that stays busy leaves no line that may be another's.
+      for _ in 0..BUSY_TRIES {
+         patches.evaluated(id, second.clone(), Outcome::Busy);
+      }
+      assert!(patches.merged(23).is_empty());
+
+      // A new row at that distance draws nothing kept about the one before.
+      asked(id, &second);
+      patches.retire(|slot| slot.anchor == 20);
+      let kept = Outcome::Text(Some(Rendered {
+         text:      "Media hidden".to_owned(),
+         color:     None,
+         tint:      None,
+         icons:     Vec::new(),
+         icon_tint: None,
+      }));
+      patches.results.insert((id, second.clone()), kept);
+      patches.place(Target::Content, 20, &mut Vec::new());
+      assert!(patches.merged(23).is_empty());
+      assert_eq!(asked(id, &second), 1);
+
+      // Once the message has text, the line hangs on that instead.
+      patches.mirror.apply(
+         &[
+            create(17, &format!("message.content:{FIRST}")),
+            kids(13, &[14, 17, 16]),
+         ],
+         true,
+      );
+      let gone = patches.settle_textless(&batch, &mut Vec::new(), &mut touched);
+      assert!(gone.is_empty(), "the other message had no line yet");
+      assert_eq!(place(&patches), None);
+      assert_eq!(patches.merged(13), [14, 17, 16]);
    }
 
    /// How often `id` was asked about `place` since the last look.
