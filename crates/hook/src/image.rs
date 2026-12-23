@@ -1427,6 +1427,105 @@ impl Image<'static> {
       Ok(hook.original().addr().get())
    }
 
+   /// Points each `bl` in `calls` to the detour paired with it, and returns the
+   /// entry of the one function they call. Other callers still reach that
+   /// function: its entry is hooked, and a stub tells the calls apart by the
+   /// address they return to.
+   ///
+   /// # Safety
+   ///
+   /// Each detour has the function's exact ABI, return slot in `x8` included.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_calls(&self, calls: &[(usize, usize)]) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      // SAFETY: forwarded from the caller.
+      let hook = unsafe { self.attach_calls(calls) }?;
+      Ok(hook.original().addr().get())
+   }
+
+   /// [`Self::hook_calls`] for the one `bl` at `site` to a function returning
+   /// through `x8`: `detour` and the returned original take the return slot
+   /// first, as in [`Self::hook_sret_entry`].
+   ///
+   /// # Safety
+   ///
+   /// `detour` has the function's ABI with the return slot moved first.
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_call(&self, site: usize, detour: usize) -> Result<usize, crate::Error> {
+      use crate::Hook as _;
+
+      let no_memory = || {
+         crate::Error::Attach {
+            backend: "call",
+            target:  site,
+            message: "no memory for the sret thunks".to_owned(),
+         }
+      };
+      let detour = sret_callee(detour).ok_or_else(no_memory)?;
+      // SAFETY: forwarded from the caller, `detour` moves `x8` first.
+      let hook = unsafe { self.attach_calls(&[(site, detour)]) }?;
+      if let Some(original) = sret_caller(hook.original().addr().get()) {
+         return Ok(original);
+      }
+      // SAFETY: the caller hooks before any thread reaches the call, so none is
+      // inside the detour or the trampoline yet.
+      unsafe { hook.detach() }?;
+      Err(no_memory())
+   }
+
+   /// # Safety
+   ///
+   /// As for [`Self::hook_calls`].
+   #[cfg(arm64_desktop)]
+   unsafe fn attach_calls(&self, calls: &[(usize, usize)]) -> Result<crate::Inline, crate::Error> {
+      use std::sync::atomic::AtomicPtr;
+
+      use crate::arm64::{
+         self,
+         Insn,
+      };
+
+      let refuse = |target: usize, message: &str| {
+         crate::Error::Attach {
+            backend: "call",
+            target,
+            message: message.to_owned(),
+         }
+      };
+      let callee = |site: usize| {
+         let word = self
+            .read(site, 4)
+            .filter(|_| self.is_code(site))
+            .and_then(|code| code.try_into().ok())
+            .ok_or(crate::Error::Unmapped { addr: site })?;
+         match arm64::decode(u32::from_le_bytes(word), site) {
+            Insn::Bl { target } => Ok(target),
+            _ => Err(refuse(site, "not a direct call")),
+         }
+      };
+      let &[(first, _), ref rest @ ..] = calls else {
+         return Err(refuse(0, "no calls to hook"));
+      };
+      let addr = callee(first)?;
+      for &(site, _) in rest {
+         if callee(site)? != addr {
+            return Err(refuse(site, "the calls reach different functions"));
+         }
+      }
+      let returns = calls
+         .iter()
+         .map(|&(site, detour)| (site + 4, detour))
+         .collect::<Vec<_>>();
+      let slot = Box::leak(Box::new(AtomicPtr::new(std::ptr::null_mut())));
+      let stub = jit_copy(&arm64::call_stub(&returns, std::ptr::from_ref(slot).addr()))
+         .ok_or_else(|| refuse(addr, "no memory for the call stub"))?;
+      let (target, stub) = self.hook_targets(addr, stub)?;
+      // SAFETY: forwarded from the caller. The stub keeps the arguments, and
+      // sunhook fills `slot` before the jump to the stub is written.
+      unsafe { crate::Inline::attach_into(target, stub, slot) }
+   }
+
    /// Like [`Self::hook_entry`] for a function returning through `x8`:
    /// `detour` takes the return slot as its first argument, and so does the
    /// returned original. With `return_arg`, `detour` also gets the caller's

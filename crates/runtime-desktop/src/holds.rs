@@ -207,9 +207,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::NoMessageFade => crate::message_fade::ready(),
       #[cfg(not(x86_desktop))]
       Hold::NoMessageFade => false,
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       Hold::RoleColors(place) => crate::role_colors::ready(place),
-      #[cfg(not(x86_desktop))]
+      #[cfg(not(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64"))))]
       Hold::RoleColors(_) => false,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
@@ -380,7 +380,7 @@ fn apply(held: &[Held]) {
    crate::folder_toggle::set(held.iter().filter_map(|entry| {
       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
    }));
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    crate::role_colors::show(held.iter().filter_map(|entry| {
       if let Hold::RoleColors(place) = entry.hold { Some(place) } else { None }
    }));

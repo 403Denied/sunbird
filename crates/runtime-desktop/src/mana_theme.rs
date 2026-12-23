@@ -1277,7 +1277,7 @@ pub fn debug_tokens(requested: Option<&[String]>) -> DebugTokens {
 
 /// Draws every view again, the ones Discord keeps from their last layout too,
 /// which a redraw request leaves as they are.
-#[cfg(x86_desktop)]
+#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
 pub fn repaint() {
    STATE.lock().unwrap_or_else(PoisonError::into_inner).repaint = true;
    request_apply();

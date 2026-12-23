@@ -24,7 +24,7 @@ type TextColor = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
 
 pub struct Dialog {
    place:  RoleColorPlace,
-   avatar: OnceLock<(Avatar, isize)>,
+   avatar: OnceLock<(Avatar, Option<isize>)>,
    line:   OnceLock<(Line, TextColor)>,
 }
 pub static REACTORS: Dialog = Dialog::new(RoleColorPlace::Reactors);
@@ -43,8 +43,68 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       role_colors::reactor_name(ix)
    });
    let voter = crate::located::get("role_colors::voter_name", || role_colors::voter_name(ix));
-   REACTORS.install(image, reactor, text.color, avatar::<false>, name::<false>);
-   VOTERS.install(image, voter, text.color, avatar::<true>, name::<true>);
+   let reactor = REACTORS.install(image, reactor, avatar::<false>);
+   let voter = VOTERS.install(image, voter, avatar::<true>);
+   let names = [
+      reactor.map(|site| (&REACTORS, site, name::<false> as Line)),
+      voter.map(|site| (&VOTERS, site, name::<true> as Line)),
+   ];
+   // SAFETY: the single-line setter and the header color setter take the same
+   // text node, and both are calls in the rows, located before any view
+   // renders.
+   unsafe {
+      let color = std::mem::transmute::<usize, TextColor>(text.color);
+      hook_names(image, &names, color);
+   }
+}
+
+/// Hooks each row's call of the single-line setter.
+///
+/// # Safety
+///
+/// Each site is such a call, and `color` takes the setter's node.
+#[cfg(x86_desktop)]
+unsafe fn hook_names(
+   image: &Image<'static>,
+   names: &[Option<(&Dialog, usize, Line)>],
+   color: TextColor,
+) {
+   for &(row, site, line) in names.iter().flatten() {
+      // SAFETY: forwarded from the caller.
+      if let Some(orig) =
+         unsafe { crate::hook_call::<Line>(image, site, line as usize, "dialog name") }
+      {
+         let _ = row.line.set((orig, color));
+      }
+   }
+}
+
+/// Hooks each row's call of the single-line setter. Both reach the one entry,
+/// which takes a single hook.
+///
+/// # Safety
+///
+/// Each site is such a call, and `color` takes the setter's node.
+#[cfg(target_arch = "aarch64")]
+unsafe fn hook_names(
+   image: &Image<'static>,
+   names: &[Option<(&Dialog, usize, Line)>],
+   color: TextColor,
+) {
+   let calls = names
+      .iter()
+      .flatten()
+      .map(|&(_, site, line)| (site, line as usize))
+      .collect::<Vec<_>>();
+   if calls.is_empty() {
+      return;
+   }
+   // SAFETY: forwarded from the caller.
+   if let Some(orig) = unsafe { crate::typed::<Line>(image.hook_calls(&calls), "dialog names") } {
+      for (row, ..) in names.iter().flatten() {
+         let _ = row.line.set((orig, color));
+      }
+   }
 }
 
 impl Dialog {
@@ -60,39 +120,27 @@ impl Dialog {
       self.line.get().is_some()
    }
 
+   /// Hooks the row's avatar and returns the call that lays out its name.
    fn install(
       &self,
       image: &Image<'static>,
       found: Found<DialogName>,
-      color: usize,
       avatar: Avatar,
-      line: Line,
-   ) {
+   ) -> Option<usize> {
       let found = match found {
          Ok(found) => found,
          Err(err) => {
             log::warn!("role colors: {err}");
-            return;
+            return None;
          },
       };
-      // SAFETY: both are calls in this row, located before any view renders.
-      // The avatar receives the person and the optional guild. The single-line
-      // setter and the header color setter take the same text node.
-      unsafe {
-         let Some(orig) =
-            crate::hook_call::<Avatar>(image, found.avatar, avatar as usize, "dialog avatar")
-         else {
-            return;
-         };
-         let _ = self.avatar.set((orig, found.user));
-         if let Some(orig) =
-            crate::hook_call::<Line>(image, found.site, line as usize, "dialog name")
-         {
-            let _ = self
-               .line
-               .set((orig, std::mem::transmute::<usize, TextColor>(color)));
-         }
-      }
+      // SAFETY: a call in this row, located before any view renders. The avatar
+      // receives the person and the optional guild.
+      let orig = unsafe {
+         super::hook_sret_call::<Avatar>(image, found.avatar, avatar as usize, "dialog avatar")
+      }?;
+      let _ = self.avatar.set((orig, found.user));
+      Some(found.site)
    }
 }
 
@@ -117,10 +165,12 @@ unsafe extern "C" fn avatar<const POLL: bool>(
    let (row, pending) = dialog::<POLL>();
    let (original, user) = row.avatar.wait();
    let color = if some == 1 && super::shows(row.place) && !person.is_null() {
-      // SAFETY: the same user field the avatar call reads from its second argument.
-      super::member_color(guild, unsafe {
-         person.offset(*user).cast::<u64>().read_unaligned()
-      })
+      let user = user.map_or(person.addr() as u64, |at| {
+         // SAFETY: the same user field the avatar call reads from its second
+         // argument.
+         unsafe { person.offset(at).cast::<u64>().read_unaligned() }
+      });
+      super::member_color(guild, user)
    } else {
       None
    };

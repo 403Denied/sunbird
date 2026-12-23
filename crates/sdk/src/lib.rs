@@ -186,16 +186,16 @@ names! {
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
       /// User mentions in messages take the member's role color, text and pill, as
-      /// Discord's own mentions of a role do. x86-64 desktop.
+      /// Discord's own mentions of a role do. x86-64 and macOS.
       RoleColorMentions = "role-color-mentions",
-      /// Role headers in the member list take their role's color. x86-64 desktop.
+      /// Role headers in the member list take their role's color. x86-64 and macOS.
       RoleColorMemberList = "role-color-member-list",
       /// People in a server's voice channels take their role color in the channel list. x86-64
-      /// desktop.
+      /// and macOS.
       RoleColorVoiceUsers = "role-color-voice-users",
-      /// People in the dialog of who reacted take their role color. x86-64 desktop.
+      /// People in the dialog of who reacted take their role color. x86-64 and macOS.
       RoleColorReactors = "role-color-reactors",
-      /// People in the dialog of who voted in a poll take their role color. x86-64 desktop.
+      /// People in the dialog of who voted in a poll take their role color. x86-64 and macOS.
       RoleColorPollVoters = "role-color-poll-voters",
       /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
       /// sends. x86-64 and macOS.

@@ -7,12 +7,10 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::RoleColorPlace;
-use phoenix_sigs::locate::{
-   Frame,
-   role_colors::{
-      self,
-      VoiceName,
-   },
+#[cfg(x86_desktop)] use phoenix_sigs::locate::Frame;
+use phoenix_sigs::locate::role_colors::{
+   self,
+   VoiceName,
 };
 
 /// What the row picks the color of a name's box by, as far as it is read.
@@ -35,6 +33,40 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
+   install_pick(image, found);
+}
+
+/// The locator gives the row's slots from its state, so the state stands in
+/// for the frame.
+#[cfg(target_arch = "aarch64")]
+fn install_pick(image: &Image<'static>, found: VoiceName) {
+   unsafe extern "C" fn pick(
+      out: *mut c_void,
+      node: *mut c_void,
+      state: *mut State,
+   ) -> *mut c_void {
+      // SAFETY: the call's own arguments.
+      unsafe { pick_detour(out, node, state, state.cast()) }
+   }
+
+   // SAFETY: runs before Discord's threads; the detour has the call's ABI,
+   // whose arguments the locator checked.
+   let orig = unsafe {
+      super::hook_sret_call::<PickColor>(
+         image,
+         found.site,
+         pick as *const () as usize,
+         "role colors: voice users",
+      )
+   };
+   if let Some(orig) = orig {
+      let _ = HOOK.set((found, orig));
+      log::info!("role colors: hooked voice users @ {:#x}", found.site);
+   }
+}
+
+#[cfg(x86_desktop)]
+fn install_pick(image: &Image<'static>, found: VoiceName) {
    let abi = phoenix_hook::x86::Abi::of(image);
    let island = Frame::of(abi).island(abi.arg(3));
    // SAFETY: runs before Discord's threads; the island only sets the fourth

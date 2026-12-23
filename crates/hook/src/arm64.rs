@@ -848,6 +848,51 @@ pub fn pass_x3_stub(detour: usize, slot: usize) -> [u8; 32] {
    stub
 }
 
+/// Code that sends each of `calls`, a return address with its detour, to that
+/// detour.
+///
+/// Every other caller goes to the word at `slot`. It tells them by `x30`, and
+/// clobbers only `x16` and the flags, which a call may.
+#[must_use]
+pub fn call_stub(calls: &[(usize, usize)], slot: usize) -> Vec<u8> {
+   const WORDS: usize = 5;
+   let literal = |at: usize, pool: usize, index: usize| {
+      let words = u32::try_from(pool + index * 2 - at).unwrap_or(0);
+      0x5800_0000 | words << 5 | 16
+   };
+   let tail = calls.len() * WORDS;
+   let pool = (tail + 3).next_multiple_of(2);
+   let mut words = Vec::with_capacity(pool);
+   for index in 0..calls.len() {
+      let at = words.len();
+      words.extend([
+         literal(at, pool, index * 2),         // ldr x16, the return address
+         0xEB10_03DF,                          // cmp x30, x16
+         0x5400_0061,                          // b.ne #12, the next call
+         literal(at + 3, pool, index * 2 + 1), // ldr x16, its detour
+         0xD61F_0200,                          // br x16
+      ]);
+   }
+   words.extend([
+      literal(tail, pool, calls.len() * 2), // ldr x16, slot
+      0xF940_0210,                          // ldr x16, [x16]
+      0xD61F_0200,                          // br x16
+   ]);
+   words.resize(pool, NOP);
+   let mut code = words
+      .iter()
+      .flat_map(|word| word.to_le_bytes())
+      .collect::<Vec<u8>>();
+   for word in calls
+      .iter()
+      .flat_map(|&call| <[usize; 2]>::from(call))
+      .chain([slot])
+   {
+      code.extend((word as u64).to_le_bytes());
+   }
+   code
+}
+
 /// `nop`.
 const NOP: u32 = 0xD503_201F;
 
@@ -1086,6 +1131,81 @@ mod tests {
          u32::from_le_bytes(full[44..48].try_into().unwrap()),
          mov(0, 8)
       );
+   }
+
+   #[test]
+   fn call_stubs_load_their_literals() {
+      for calls in [&[(0x1004, 0x42)][..], &[(0x1004, 0x42), (0x2004, 0x43)]] {
+         let code = call_stub(calls, 0x99);
+         let loaded = code
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(at, &word)| {
+               let word = u32::from_le_bytes(word);
+               let from = (at + (word >> 5 & 0x7_FFFF) as usize) * 4;
+               (word & 0xFF00_001F == 0x5800_0010).then(|| {
+                  assert_eq!(from % 8, 0);
+                  usize::from_le_bytes(code[from..from + 8].try_into().unwrap())
+               })
+            })
+            .collect::<Vec<_>>();
+         let wanted = calls
+            .iter()
+            .flat_map(|&call| <[usize; 2]>::from(call))
+            .chain([0x99])
+            .collect::<Vec<_>>();
+         assert_eq!(loaded, wanted);
+      }
+   }
+
+   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+   #[test]
+   fn call_stubs_tell_calls_apart() {
+      use std::sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      };
+
+      extern "C" fn original(value: usize) -> usize {
+         value + 1
+      }
+      extern "C" fn detour(value: usize) -> usize {
+         value + 2
+      }
+      let callee = AtomicUsize::new(0);
+      let calls_it = || {
+         let words: [u32; 6] = [
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-16]!
+            0x5800_00B0, // ldr x16, #20: the cell below
+            0xF940_0210, // ldr x16, [x16]
+            0xD63F_0200, // blr x16
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #16
+            0xD65F_03C0, // ret
+         ];
+         let mut code = words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<u8>>();
+         code.extend((callee.as_ptr().addr() as u64).to_le_bytes());
+         crate::image::jit_copy(&code).expect("executable memory")
+      };
+      let (hooked, other) = (calls_it(), calls_it());
+      let slot = original as *const () as usize;
+      let stub = call_stub(
+         &[(hooked + 16, detour as *const () as usize)],
+         std::ptr::from_ref(&slot).addr(),
+      );
+      callee.store(
+         crate::image::jit_copy(&stub).expect("executable memory"),
+         Ordering::Release,
+      );
+      // SAFETY: both hold the code above, which keeps the argument and returns
+      // what the stub's target does.
+      let [hooked, other] = [hooked, other]
+         .map(|code| unsafe { std::mem::transmute::<usize, extern "C" fn(usize) -> usize>(code) });
+      assert_eq!((hooked(1), other(1)), (3, 2));
    }
 
    #[test]

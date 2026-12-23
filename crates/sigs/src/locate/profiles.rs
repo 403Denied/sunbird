@@ -280,6 +280,9 @@ fn div_push(ix: &Index<'_>, child: usize, div_size: usize) -> Option<usize> {
 
 /// `addr` past the `jmp` thunks Windows builds call through.
 pub(super) fn unthunk(ix: &Index<'_>, mut addr: usize) -> usize {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return addr;
+   }
    for _ in 0..4 {
       match ix
          .image

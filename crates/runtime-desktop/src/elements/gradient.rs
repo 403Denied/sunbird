@@ -27,7 +27,7 @@ impl Ramp {
 #[derive(Default)]
 struct Paint {
    ramps:      HashMap<u32, Ramp>,
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    mentions:   std::collections::HashSet<(u32, u64)>,
    last_color: Option<([u32; 4], u32)>,
    redraw:     bool,
@@ -56,9 +56,9 @@ pub fn wanted() -> bool {
    if !registered() {
       return false;
    }
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    let labels = crate::role_colors::active();
-   #[cfg(not(x86_desktop))]
+   #[cfg(not(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64"))))]
    let labels = false;
    if super::supported()
       && (labels || phoenix_runtime::wasm_decorates(phoenix_runtime::Decoration::MessageText))
@@ -81,7 +81,7 @@ pub fn text(primary: Color, stops: [Option<Color>; 2], message: Option<u64>) -> 
    let (key, first) = PAINT.with_borrow_mut(|paint| {
       let first = paint.ramps.is_empty();
       let key = paint.insert(Ramp(primary, second, stops[1]), message.is_some());
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       if let Some(id) = message
          && key != primary.to_rgba_u32()
       {
@@ -189,7 +189,7 @@ pub unsafe fn glyph(window: usize, left: f32, top: f32, hsla: [f32; 4]) -> Optio
       };
       // Only pills use opaque RGB keys. Require their enclosing message
       // or composer too, so a matching solid role elsewhere stays solid.
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       if key & 255 == 255 && paint.ramps.contains_key(&key) {
          // SAFETY: the caller's live GPUI window.
          let stack = unsafe { super::FOUND.get()?.stack(window) }?;

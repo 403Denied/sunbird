@@ -36,8 +36,14 @@ use phoenix_runtime::{
 mod composer;
 mod dialogs;
 mod member_list;
+#[cfg(target_arch = "aarch64")]
+mod mention_runs;
+#[cfg(x86_desktop)]
 mod mentions;
 mod voice;
+
+#[cfg(target_arch = "aarch64")]
+use mention_runs as mentions;
 
 static SHOWN: AtomicU8 = AtomicU8::new(0);
 
@@ -90,6 +96,49 @@ fn shows(place: RoleColorPlace) -> bool {
 
 pub fn reads_rows() -> bool {
    shows(RoleColorPlace::Mentions)
+}
+
+/// [`crate::hook_call`], which arm64 does at the entry of what `site` calls.
+///
+/// # Safety
+///
+/// As for [`crate::hook_call`].
+unsafe fn hook_call<F: Copy>(
+   image: &Image<'static>,
+   site: usize,
+   detour: usize,
+   what: &str,
+) -> Option<F> {
+   // SAFETY: forwarded from the caller.
+   #[cfg(x86_desktop)]
+   let hooked = unsafe { image.hook_call(site, &[], detour) };
+   // SAFETY: forwarded from the caller.
+   #[cfg(target_arch = "aarch64")]
+   let hooked = unsafe { image.hook_calls(&[(site, detour)]) };
+   // SAFETY: the original has the target's ABI, which is `F`'s.
+   unsafe { crate::typed(hooked, what) }
+}
+
+/// [`hook_call`] for a target returning through a slot, which `detour` and the
+/// returned original both take first.
+///
+/// # Safety
+///
+/// As for [`crate::hook_call`].
+unsafe fn hook_sret_call<F: Copy>(
+   image: &Image<'static>,
+   site: usize,
+   detour: usize,
+   what: &str,
+) -> Option<F> {
+   // SAFETY: x86-64 passes the slot first already.
+   #[cfg(x86_desktop)]
+   let hooked = unsafe { image.hook_call(site, &[], detour) };
+   // SAFETY: forwarded from the caller.
+   #[cfg(target_arch = "aarch64")]
+   let hooked = unsafe { image.hook_sret_call(site, detour) };
+   // SAFETY: the original has the target's ABI, which is `F`'s.
+   unsafe { crate::typed(hooked, what) }
 }
 
 /// Node text takes RGBA, but mention pills take a role RGB.

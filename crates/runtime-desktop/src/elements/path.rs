@@ -113,7 +113,7 @@ impl<'a> Stack<'a> {
    }
 
    /// Every aligned word of the entries, for a number an ID carries.
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    pub fn words(&self) -> impl Iterator<Item = u64> + 'a {
       self
          .bytes

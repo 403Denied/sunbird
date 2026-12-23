@@ -113,7 +113,7 @@ mod recovery;
 mod redraw;
 #[cfg(windows)]
 mod restart;
-#[cfg(x86_desktop)]
+#[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
 mod role_colors;
 mod roles;
 mod rows;
@@ -616,7 +616,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("message_toolbar", || message_toolbar::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_folds", || folds::install(&image, &ix));
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    feature("role_colors", || role_colors::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
