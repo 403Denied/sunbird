@@ -348,6 +348,13 @@ enum Handler {
       key:   u32,
       value: String,
    },
+   /// Tap on a select of a wasm page, which opens the sheet of its entries.
+   TreeSelect {
+      page:     u32,
+      key:      u32,
+      entries:  Vec<phoenix_runtime::SelectEntry>,
+      selected: Option<String>,
+   },
    /// Tap on an in-app notification banner card.
    BannerPress(u32),
    /// Tap on an in-app notification banner's dismiss button.

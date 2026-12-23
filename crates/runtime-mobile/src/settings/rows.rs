@@ -113,6 +113,15 @@ pub fn danger(mut row: Tree) -> Tree {
    row
 }
 
+/// A button row without an icon that shows the option a select is on.
+pub fn picked_row(option: &str, press: Press) -> Tree {
+   let mut root = button_row(option, ICON_PLUGIN, Some(press), true);
+   if let Some(row) = root.kids.first_mut() {
+      row.kids.remove(0);
+   }
+   root
+}
+
 /// A button row without an icon, with a checkmark in the chevron's place when
 /// `selected`.
 pub fn select_row(label: &str, selected: bool, press: Press) -> Tree {

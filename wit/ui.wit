@@ -79,8 +79,8 @@ interface ui {
    }
 
    /// Discord's dropdown, made with `node.create-select`. Picking an entry sends `input` with its
-   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. Phones
-   /// list the entries as rows with a check on the pick.
+   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. With
+   /// `none` it asks for a pick. Phones list the entries in a sheet with a check on the pick.
    record select {
       entries: list<select-entry>,
       selected: option<string>,

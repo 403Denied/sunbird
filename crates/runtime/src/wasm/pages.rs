@@ -84,6 +84,17 @@ impl Made {
       true
    }
 
+   /// Whether `value` is still one of this choice control's entries.
+   fn offers(&self, value: &str) -> bool {
+      match self {
+         Self::Select(select)
+         | Self::Segmented(select)
+         | Self::Radio(select)
+         | Self::Tabs(select) => select.entries.iter().any(|entry| entry.value == value),
+         _ => true,
+      }
+   }
+
    /// Whether what the user did in it is drawn from the node rather than
    /// held by the platform, as a range's dragged pair is.
    const fn picks(&self) -> bool {
@@ -132,6 +143,14 @@ impl NodeData {
          highlight: false,
          color: None,
       }))
+   }
+
+   fn pick_choice(&mut self, value: String) -> bool {
+      if !self.made.offers(&value) {
+         return false;
+      }
+      self.typed = Some(value);
+      true
    }
 
    /// The component, for a node made from one.
@@ -665,6 +684,7 @@ pub fn event(id: u64, event: PageEvent) {
    let tag = data.tag;
    let mut select = data.made.picks();
    let mut pick = None;
+   let mut choice = None;
    let ui_event = match event {
       PageEvent::Pressed(_) => UiEvent::Press,
       PageEvent::Toggled(_, on) => {
@@ -676,7 +696,14 @@ pub fn event(id: u64, event: PageEvent) {
          UiEvent::Toggled(on)
       },
       PageEvent::Typed(_, text) => {
-         data.typed = Some(text.clone());
+         if select {
+            if !data.made.offers(&text) {
+               return;
+            }
+            choice = Some((Arc::clone(&node), text.clone()));
+         } else {
+            data.typed = Some(text.clone());
+         }
          UiEvent::Input(text)
       },
       PageEvent::Picked {
@@ -719,6 +746,11 @@ pub fn event(id: u64, event: PageEvent) {
          // the plugin store, immediately before the callback.
          if let Some((node, color, revision)) = pick
             && !lock(&node).made.pick_color(color, revision)
+         {
+            return Ok(());
+         }
+         if let Some((node, value)) = choice
+            && !lock(&node).pick_choice(value)
          {
             return Ok(());
          }

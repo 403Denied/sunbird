@@ -346,6 +346,12 @@ impl Patches {
                event: PageEvent::Typed(key, value),
             });
          },
+         Handler::TreeSelect {
+            page,
+            key,
+            entries,
+            selected,
+         } => super::tree::open_select(page, key, entries, selected.as_deref()),
          Handler::BannerPress(id) => queue(Job::BannerPressed(id)),
          Handler::BannerDismiss(id) => queue(Job::DismissBanner(id)),
          Handler::Mounted {

@@ -128,7 +128,9 @@ enum Press {
    Uninstall(usize),
    /// A plugin's switch or button, by its index in [`PluginInfo::settings`].
    Setting(usize, usize),
-   /// Option `option` of a plugin's select setting.
+   /// A plugin's select setting, which opens the sheet of its options.
+   OpenSelect(usize, usize),
+   /// Option `option` of a plugin's multi-select setting.
    Choose(usize, usize, usize),
    /// Asks the site for Sunbird and plugin updates, and on Android for a
    /// newer Discord.
@@ -204,6 +206,9 @@ enum Job {
    Picked(crate::picker::Picked),
    PickedTheme(crate::picker::Picked),
    PickedIcon(crate::picker::Picked),
+   /// The value picked for a plugin's select setting, by its name and the
+   /// setting's key: the settings can change while the sheet is open.
+   Chosen(String, String, String),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -387,6 +392,7 @@ pub fn start() {
             | Job::Picked(_)
             | Job::PickedTheme(_)
             | Job::PickedIcon(_)
+            | Job::Chosen(..)
             | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
@@ -507,6 +513,12 @@ fn plugin_entries() -> Vec<(u64, String, String)> {
 /// A new paint or base changes the entry and navigator shell too.
 pub fn repaint() {
    send(Job::ThemeChanged);
+}
+
+/// Sets select setting `key` of `plugin` to `value`, from the sheet of its
+/// options.
+pub fn choose(plugin: String, key: String, value: String) {
+   send(Job::Chosen(plugin, key, value));
 }
 
 /// Rebuilds the open pages, for state that changed outside them.

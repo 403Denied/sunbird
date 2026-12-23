@@ -18,6 +18,7 @@ use crate::settings::{
       button_row,
       danger,
       notice_section,
+      picked_row,
       section,
       select_row,
       switch_row,
@@ -151,17 +152,12 @@ fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>)
          },
          Control::Color(hex) => fields.push(field(hex, InputKind::Text)),
          Control::Select { options, chosen } => {
-            let rows = (0..)
-               .zip(options)
-               .map(|(option, choice)| {
-                  select_row(
-                     &choice.label,
-                     choice.value == *chosen,
-                     Press::Choose(index, at, option),
-                  )
-               })
-               .collect();
-            fields.push(section(&setting.title, rows));
+            let picked = options
+               .iter()
+               .find(|choice| choice.value == *chosen)
+               .map_or("Select", |choice| choice.label.as_str());
+            let row = picked_row(picked, Press::OpenSelect(index, at));
+            fields.push(section(&setting.title, vec![row]));
          },
          Control::Multi { options, chosen } => {
             let rows = (0..)

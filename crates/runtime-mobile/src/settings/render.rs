@@ -305,6 +305,7 @@ impl Settings {
          | Job::Press(
             Press::Submit(Field::Search(_) | Field::Code(_))
             | Press::PickFile
+            | Press::OpenSelect(..)
             | Press::ExportList
             | Press::ImportList
             | Press::PickTheme
@@ -329,7 +330,8 @@ impl Settings {
          )
          | Job::Picked(_)
          | Job::PickedTheme(_)
-         | Job::PickedIcon(_) => self.rerender_all(None),
+         | Job::PickedIcon(_)
+         | Job::Chosen(..) => self.rerender_all(None),
          Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl | Field::IconUrl))) => {
             let mut ops = self.clear_ops(field);
             ops.extend(self.rerender_all(None));

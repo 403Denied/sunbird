@@ -14,22 +14,29 @@ use std::{
    thread,
 };
 
+use phoenix_runtime::{
+   Choice,
+   PageEvent,
+};
 use phoenix_ui_mobile::Op;
 
-use crate::patches::{
-   Before,
-   Handler,
-   Patches,
-   Place,
-   Slot,
-   SlotKind,
-   targets,
-   wasm::Subject,
-   worker::{
-      Job,
-      WORKER_THREAD,
-      queue,
+use crate::{
+   patches::{
+      Before,
+      Handler,
+      Patches,
+      Place,
+      Slot,
+      SlotKind,
+      targets,
+      wasm::Subject,
+      worker::{
+         Job,
+         WORKER_THREAD,
+         queue,
+      },
    },
+   settings::ICON_CHECK,
 };
 
 /// A menu sheet row a plugin asked for.
@@ -45,6 +52,18 @@ pub enum Answer {
    Wait(Sender<i32>),
    /// Wasm action `action`, pressed on `on`, whose child row is chosen.
    Submenu { action: u64, on: Subject },
+   /// Select `key` of wasm page `page`, whose entries have `values`.
+   Select {
+      page:   u32,
+      key:    u32,
+      values: Vec<String>,
+   },
+   /// Select setting `key` of `plugin`, whose options have `values`.
+   Setting {
+      plugin: String,
+      key:    String,
+      values: Vec<String>,
+   },
 }
 
 impl Answer {
@@ -59,8 +78,65 @@ impl Answer {
                queue(Job::ActionChild { action, child, on });
             }
          },
+         Self::Setting {
+            plugin,
+            key,
+            values,
+         } => {
+            if let Some(value) = picked(index, values) {
+               crate::settings::choose(plugin, key, value);
+            }
+         },
+         Self::Select { page, key, values } => {
+            if let Some(value) = picked(index, values) {
+               queue(Job::TreeEvent {
+                  page,
+                  event: PageEvent::Typed(key, value),
+               });
+            }
+         },
       }
    }
+}
+
+/// A row for each of a select's options, given as its label and whether it is
+/// the pick, which has a check.
+pub fn options<'label>(options: impl Iterator<Item = (&'label str, bool)>) -> Vec<MenuItem> {
+   options
+      .map(|(label, picked)| {
+         MenuItem {
+            label:  label.to_owned(),
+            icon:   picked.then(|| ICON_CHECK.to_owned()),
+            danger: false,
+         }
+      })
+      .collect()
+}
+
+/// The value of row `index`, `None` when the sheet was swiped away.
+fn picked(index: i32, values: Vec<String>) -> Option<String> {
+   values.into_iter().nth(usize::try_from(index).ok()?)
+}
+
+/// Opens the sheet of `choices` for select setting `key` of `plugin`.
+pub fn open_setting(plugin: &str, key: &str, choices: &[Choice], chosen: &str) {
+   if choices.is_empty() {
+      return;
+   }
+   queue(Job::Menu {
+      title:  None,
+      body:   None,
+      items:  options(
+         choices
+            .iter()
+            .map(|choice| (choice.label.as_str(), choice.value == chosen)),
+      ),
+      answer: Answer::Setting {
+         plugin: plugin.to_owned(),
+         key:    key.to_owned(),
+         values: choices.iter().map(|choice| choice.value.clone()).collect(),
+      },
+   });
 }
 
 /// Scrollable text content shown inside a plugin sheet.
@@ -166,5 +242,18 @@ impl Patches {
       }
       out.push(Op::Delete { ids: slot.all });
       out
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_pick_is_the_value_its_row_was_drawn_for() {
+      let values = || ["a".to_owned(), "b".to_owned()].to_vec();
+      assert_eq!(picked(1, values()).as_deref(), Some("b"));
+      assert_eq!(picked(-1, values()), None, "swiped away");
+      assert_eq!(picked(2, values()), None);
    }
 }

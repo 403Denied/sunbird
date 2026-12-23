@@ -5944,7 +5944,7 @@ impl Tree<'_> {
       let chosen = options
          .iter()
          .find_map(|(label, chosen, _)| chosen.then_some(label.as_str()))
-         .unwrap_or_default();
+         .unwrap_or("Select");
       let mut block = gpui::v_stack(0.0)?;
       gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
       crate::floating_panels::leave_press_to_control(&mut block);
