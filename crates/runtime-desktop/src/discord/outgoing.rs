@@ -1167,7 +1167,7 @@ fn start(runtime: &Runtime, job: Job) -> Option<Flight> {
    };
    let logged = traffic::start(
       STANDARD_METHODS[usize::from(request.method)],
-      &request.path,
+      &request.url,
       &request.headers,
       &request.body,
    );

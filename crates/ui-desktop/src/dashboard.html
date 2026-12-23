@@ -407,6 +407,7 @@
   <div class="tools hidden" data-for="network">
     <span id="net-note" role="status"></span>
     <span id="net-hidden"></span>
+    <label class="follow" title="Show redacted headers (Authorization, Cookie) and secret bodies, and include them in Copy as cURL"><input type="checkbox" id="net-unredact" /> Unredact secrets</label>
     <label class="follow" title="Hides telemetry (/science, /metrics) and game build polling"><input type="checkbox" id="net-noise" checked /> Hide noise</label>
     <input type="search" id="net-filter" placeholder="Filter, -term hides" aria-label="Filter requests, a leading minus hides matches" />
     <button id="net-clear" class="ghost" title="Clear the list">Clear</button>
@@ -489,6 +490,8 @@
 </main>
 <div class="menu hidden" id="menu" role="menu">
   <button role="menuitem" data-act="copy">Copy as phoenix request</button>
+  <button role="menuitem" data-act="curl">Copy as cURL (bash)</button>
+  <button role="menuitem" data-act="powershell">Copy as cURL (PowerShell)</button>
   <button role="menuitem" data-act="send">Send in console</button>
   <hr />
   <button role="menuitem" data-act="path">Copy path</button>
@@ -905,8 +908,7 @@ $('reload').onclick = async () => {
   }
 };
 
-// Network: Discord's own API requests, from the runtime's in-memory log,
-// which never holds headers.
+// Network: Discord's own API requests, from the runtime's in-memory log.
 const rows = $('net-rows');
 const menu = $('menu');
 const details = new Map();
@@ -1076,17 +1078,20 @@ async function pollNet() {
   }
 }
 
+const unredact = () => $('net-unredact').checked;
+
 // Bodies stay cached once the response is in, since they no longer change.
 async function entry(id) {
   if (details.has(id)) return details.get(id);
-  const found = JSON.parse(await api('/http/' + id));
-  if (found.response) details.set(id, found);
+  const raw = unredact();
+  const found = JSON.parse(await api('/http/' + id + (raw ? '?unredact=1' : '')));
+  if (found.response && raw === unredact()) details.set(id, found);
   return found;
 }
 
 function bodyText(body) {
   if (!body.size) return '(empty)';
-  if (body.text == null) return '(not kept: it can carry a credential)';
+  if (body.text == null) return '(redacted: enable "Unredact secrets" to view)';
   const text = pretty(body.text);
   return body.truncated ? text + `\n\n(cut short, ${size(body.size)} in all)` : text;
 }
@@ -1151,6 +1156,66 @@ function snippet(found) {
   return `phoenix.discord.request(${JSON.stringify(found.path)}, { method: ${JSON.stringify(found.method)}${body} })`;
 }
 
+function quoteShell(value, powershell) {
+  if (powershell) {
+    const literal = (part) => "'" + part.replace(/['\u2018-\u201b]/g, '$&$&') + "'";
+    if (!/[\r\n]/.test(value)) return literal(value);
+    const parts = value.split(/(\r\n|\r|\n)/).filter((part) => part.length > 0).map((part) => {
+      if (part === '\r\n') return '"`r`n"';
+      if (part === '\r') return '"`r"';
+      if (part === '\n') return '"`n"';
+      return literal(part);
+    });
+    return '(' + parts.join(' + ') + ')';
+  }
+  if (/[\r\n]/.test(value)) {
+    return "$'" + value
+      .replaceAll('\\', '\\\\')
+      .replaceAll("'", "\\'")
+      .replaceAll('\r', '\\r')
+      .replaceAll('\n', '\\n') + "'";
+  }
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+// Build a cURL command carrying all captured request headers (except host,
+// content-length, HTTP/2 pseudo-headers, and redacted placeholders).
+function curlCommand({ method, api_base, path, request, request_headers }, powershell) {
+  if (!api_base || !path.startsWith('/') || !/^[A-Z]+$/.test(method)) return null;
+  let url;
+  try {
+    url = new URL(api_base + path);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (request.size) {
+    if (request.truncated || request.text == null || request.text.includes('\0')) return null;
+  }
+  const quote = (value) => quoteShell(value, powershell);
+  const args = [powershell ? 'curl.exe' : 'curl', '--globoff', quote(api_base + path)];
+  if (method !== 'GET' || request.size) args.push('-X', quote(method));
+  let compressed = false;
+  let skippedRedacted = 0;
+  for (const [name, value] of byName(request_headers)) {
+    if (!name || name.startsWith(':') || /[\r\n\0:]/.test(name) || /[\r\n\0]/.test(value)) continue;
+    const lower = name.toLowerCase();
+    if (lower === 'host' || lower === 'content-length') continue;
+    if (lower === 'accept-encoding') {
+      compressed = true;
+      continue;
+    }
+    if (value === '[redacted]') {
+      skippedRedacted++;
+      continue;
+    }
+    args.push('-H', quote(value === '' ? name + ';' : name + ': ' + value));
+  }
+  if (compressed) args.push('--compressed');
+  if (request.size) args.push('--data-raw', quote(request.text));
+  return { command: args.join(' '), skippedRedacted };
+}
+
 function note(text) {
   const at = $(tab === 'elements' ? 'el-note' : 'net-note');
   at.textContent = text;
@@ -1181,13 +1246,29 @@ async function act(name, pending) {
     return;
   }
   if (name === 'path') return copy(found.path, 'path');
+  if (name === 'curl' || name === 'powershell') {
+    if (found.request.size && found.request.text == null) {
+      return note('Request body is redacted (enable Unredact secrets to copy as cURL)');
+    }
+    if (found.request.size && found.request.truncated) {
+      return note('Request body was truncated; cannot copy full cURL');
+    }
+    const built = curlCommand(found, name === 'powershell');
+    if (!built) return note('Cannot build cURL for this request');
+    return copy(
+      built.command,
+      built.skippedRedacted
+        ? 'cURL (redacted headers omitted; enable Unredact secrets to include them)'
+        : 'cURL command',
+    );
+  }
   if (name === 'response') {
     if (!found.response) return note('No response yet');
-    if (found.response.body.text == null) return note('The response body was not kept');
+    if (found.response.body.text == null) return note('The response body is redacted (enable Unredact secrets to copy)');
     return copy(pretty(found.response.body.text), 'response');
   }
   const call = snippet(found);
-  if (!call) return note('The request body was not kept, so it cannot be repeated');
+  if (!call) return note('The request body is redacted or truncated, so it cannot be repeated');
   if (name === 'copy') return copy('await ' + call, 'request');
   if (found.method !== 'GET' && !confirm(`Send ${found.method} ${found.path} again as this account?`)) return;
   showTab('console');
@@ -1231,6 +1312,12 @@ document.addEventListener('keydown', (event) => {
 });
 $('requests').addEventListener('scroll', closeMenu);
 $('net-filter').addEventListener('input', renderNet);
+try { $('net-unredact').checked = localStorage.getItem('sunbird.unredact') === '1'; } catch {}
+$('net-unredact').addEventListener('change', () => {
+  try { localStorage.setItem('sunbird.unredact', $('net-unredact').checked ? '1' : '0'); } catch {}
+  details.clear();
+  if (selected != null) select(selected);
+});
 try { $('net-noise').checked = localStorage.getItem('sunbird.noise') !== 'shown'; } catch {}
 $('net-noise').addEventListener('change', () => {
   try { localStorage.setItem('sunbird.noise', $('net-noise').checked ? 'hidden' : 'shown'); } catch {}
@@ -1257,7 +1344,7 @@ for (const button of document.querySelectorAll('[data-copy]')) {
     }
     const body = button.dataset.copy === 'request' ? found.request : found.response?.body;
     if (!body || !body.size) return note('Nothing to copy');
-    if (body.text == null) return note('That body was not kept');
+    if (body.text == null) return note('That body is redacted (enable Unredact secrets to copy)');
     copy(pretty(body.text), button.dataset.copy === 'request' ? 'payload' : 'response');
   };
 }

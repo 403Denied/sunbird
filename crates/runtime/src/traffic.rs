@@ -1,8 +1,8 @@
 //! Discord's own API requests and their responses for the network panel.
 //!
-//! Kept in memory only while the debug shell listens. Headers are kept with the
-//! credential ones (`CREDENTIALS`) masked, so the session's `authorization`
-//! value never reaches an entry.
+//! Kept in memory only while the debug shell listens. Credential headers
+//! (`CREDENTIALS`) and secret bodies are redacted by default on read, and
+//! revealed only when a request asks for `unredact=1`.
 
 use std::{
    collections::VecDeque,
@@ -35,10 +35,10 @@ const MAX_BODY: usize = 128 << 10;
 static LOG: Mutex<VecDeque<Exchange>> = Mutex::new(VecDeque::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Serialize)]
 struct Exchange {
    id:               u64,
    method:           String,
+   api_base:         String,
    /// Under the API base, with the query.
    path:             String,
    /// Unix milliseconds.
@@ -49,38 +49,84 @@ struct Exchange {
    /// `None` where the platform does not read them, as for streamed bodies.
    response_headers: Option<Vec<Header>>,
    /// Sent for a plugin rather than by Discord.
+   plugin:           bool,
+}
+
+#[derive(Serialize)]
+struct ExchangeView<'a> {
+   id:               u64,
+   method:           &'a str,
+   api_base:         &'a str,
+   path:             &'a str,
+   time:             u64,
+   request:          BodyView<'a>,
+   request_headers:  Vec<HeaderView<'a>>,
+   response:         Option<AnswerView<'a>>,
+   response_headers: Option<Vec<HeaderView<'a>>>,
    #[serde(skip_serializing_if = "std::ops::Not::not")]
    plugin:           bool,
+}
+
+impl Exchange {
+   fn view(&self, unredact: bool) -> ExchangeView<'_> {
+      ExchangeView {
+         id:               self.id,
+         method:           &self.method,
+         api_base:         &self.api_base,
+         path:             &self.path,
+         time:             self.time,
+         request:          self.request.view(unredact),
+         request_headers:  headers_view(&self.request_headers, unredact),
+         response:         self.response.as_ref().map(|answer| answer.view(unredact)),
+         response_headers: self
+            .response_headers
+            .as_deref()
+            .map(|headers| headers_view(headers, unredact)),
+         plugin:           self.plugin,
+      }
+   }
 }
 
 /// Headers whose values are credentials, matched without case.
 const CREDENTIALS: [&str; 4] = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
 const MASKED: &str = "[redacted]";
 
-/// A header as `[name, value]`, a credential's value masked.
-#[derive(Serialize)]
+/// A captured header as `(name, value)`.
 struct Header(String, String);
+
+/// A header as `[name, value]`, masked unless unredacted.
+#[derive(Serialize)]
+struct HeaderView<'a>(&'a str, &'a str);
 
 fn headers(pairs: &[(String, String)]) -> Vec<Header> {
    pairs
       .iter()
-      .map(|(name, value)| {
-         let credential = CREDENTIALS
-            .iter()
-            .any(|masked| name.eq_ignore_ascii_case(masked));
-         Header(
-            name.clone(),
-            if credential {
-               MASKED.to_owned()
+      .map(|(name, value)| Header(name.clone(), value.clone()))
+      .collect()
+}
+
+fn is_credential(name: &str) -> bool {
+   CREDENTIALS
+      .iter()
+      .any(|masked| name.eq_ignore_ascii_case(masked))
+}
+
+fn headers_view(pairs: &[Header], unredact: bool) -> Vec<HeaderView<'_>> {
+   pairs
+      .iter()
+      .map(|Header(name, value)| {
+         HeaderView(
+            name,
+            if !unredact && is_credential(name) {
+               MASKED
             } else {
-               value.clone()
+               value
             },
          )
       })
       .collect()
 }
 
-#[derive(Serialize)]
 struct Answer {
    status: i32,
    ms:     u64,
@@ -88,11 +134,36 @@ struct Answer {
 }
 
 #[derive(Serialize)]
+struct AnswerView<'a> {
+   status: i32,
+   ms:     u64,
+   body:   BodyView<'a>,
+}
+
+impl Answer {
+   fn view(&self, unredact: bool) -> AnswerView<'_> {
+      AnswerView {
+         status: self.status,
+         ms:     self.ms,
+         body:   self.body.view(unredact),
+      }
+   }
+}
+
 struct Body {
    size:      usize,
-   /// The first [`MAX_BODY`] bytes, `None` when the body can carry a
-   /// credential.
-   text:      Option<String>,
+   /// The first [`MAX_BODY`] bytes.
+   text:      String,
+   /// Whether the body can carry a credential, redacted unless `unredact` is set.
+   secret:    bool,
+   truncated: bool,
+}
+
+#[derive(Serialize)]
+struct BodyView<'a> {
+   size:      usize,
+   /// The first [`MAX_BODY`] bytes, `None` when redacted.
+   text:      Option<&'a str>,
    truncated: bool,
 }
 
@@ -100,10 +171,20 @@ impl Body {
    fn of(path: &str, bytes: &[u8]) -> Self {
       let kept = &bytes[..bytes.len().min(MAX_BODY)];
       let text = String::from_utf8_lossy(kept).into_owned();
+      let is_secret = secret(path, &text);
       Self {
          size:      bytes.len(),
-         text:      (!secret(path, &text)).then_some(text),
+         text,
+         secret:    is_secret,
          truncated: kept.len() < bytes.len(),
+      }
+   }
+
+   fn view(&self, unredact: bool) -> BodyView<'_> {
+      BodyView {
+         size:      self.size,
+         text:      (unredact || !self.secret).then_some(self.text.as_str()),
+         truncated: self.truncated,
       }
    }
 }
@@ -137,10 +218,16 @@ fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
    LOG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Logs a request to `path` while the debug shell listens, returning its id
+/// Logs a request to `url` while the debug shell listens, returning its id
 /// for [`finish`].
-pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
+pub fn start(method: &str, url: &str, sent: &[(String, String)], body: &[u8]) -> Option<u64> {
    if !remote::listening() {
+      return None;
+   }
+   let path = crate::discord::api_path(url)?;
+   let base = url.strip_suffix(path)?;
+   // Never retain URL credentials or a query containing an API-looking path.
+   if base.contains(['@', '?', '#']) {
       return None;
    }
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +239,7 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
    let entry = Exchange {
       id,
       method: method.to_owned(),
+      api_base: base.to_owned(),
       path: path.to_owned(),
       time,
       request: Body::of(path, body),
@@ -225,16 +313,16 @@ pub fn list() -> Reply {
    )
 }
 
-/// One logged request with its bodies.
+/// One logged request with its bodies, redacting credentials unless `unredact`.
 #[must_use]
-pub fn entry(id: &str) -> Reply {
+pub fn entry(id: &str, unredact: bool) -> Reply {
    let log = log();
    id.parse::<u64>()
       .ok()
       .and_then(|id| log.iter().find(|entry| entry.id == id))
       .map_or_else(
          || remote::err("404 Not Found", "no such request in the log"),
-         remote::ok_json,
+         |entry| remote::ok_json(&entry.view(unredact)),
       )
 }
 
@@ -254,6 +342,12 @@ mod tests {
       let _shell = remote::testing::hold();
       remote::set_flag(true);
       remote::testing::listen();
+      for url in [
+         "https://user:pass@example.org/api/v9/test",
+         "https://example.org/?next=/api/v9/test",
+      ] {
+         assert!(start("GET", url, &[], b"").is_none());
+      }
       let headers = vec![
          ("Authorization".to_owned(), TOKEN.to_owned()),
          ("X-Super-Properties".to_owned(), "props".to_owned()),
@@ -275,8 +369,10 @@ mod tests {
       let id = serde_json::from_str::<serde_json::Value>(&listed).unwrap()[0]["id"]
          .as_u64()
          .unwrap();
-      let detail = text(&entry(&id.to_string()));
+      let detail = text(&entry(&id.to_string(), false));
       let parsed = serde_json::from_str::<serde_json::Value>(&detail).unwrap();
+      assert_eq!(parsed["api_base"], "https://discord.com/api/v9");
+      assert_eq!(parsed["path"], "/channels/1/messages?limit=50");
       assert_eq!(parsed["request"]["text"], "{\"q\":1}");
       assert_eq!(parsed["response"]["status"], 200);
       assert_eq!(parsed["response"]["body"]["text"], "[{\"id\":\"2\"}]");
@@ -291,24 +387,43 @@ mod tests {
       for reply in [listed, detail] {
          assert!(!reply.contains(TOKEN));
       }
+
+      let unredacted = text(&entry(&id.to_string(), true));
+      let parsed = serde_json::from_str::<serde_json::Value>(&unredacted).unwrap();
+      assert_eq!(
+         parsed["request_headers"],
+         serde_json::json!([["Authorization", TOKEN], ["X-Super-Properties", "props"]])
+      );
+      assert_eq!(
+         parsed["response_headers"],
+         serde_json::json!([["Set-Cookie", TOKEN], ["X-RateLimit-Remaining", "4"]])
+      );
    }
 
    #[test]
-   fn withholds_credential_bodies() {
-      assert!(Body::of("/auth/login", b"{}").text.is_none());
-      assert!(Body::of("/users/@me", b"{\"token\":\"x\"}").text.is_none());
+   fn withholds_credential_bodies_unless_unredacted() {
+      let login = Body::of("/auth/login", b"{\"login\":\"a\"}");
+      assert!(login.view(false).text.is_none());
+      assert_eq!(login.view(true).text, Some("{\"login\":\"a\"}"));
+      assert!(Body::of("/users/@me", b"{\"token\":\"x\"}").view(false).text.is_none());
+      assert_eq!(
+         Body::of("/users/@me", b"{\"token\":\"x\"}").view(true).text,
+         Some("{\"token\":\"x\"}")
+      );
       assert!(
          Body::of("/users/@me", b"{\"password\":\"x\"}")
+            .view(false)
             .text
             .is_none()
       );
       assert!(
          Body::of("/users/@me/connections", b"[{\"access_token\":\"x\"}]")
+            .view(false)
             .text
             .is_none()
       );
       assert_eq!(
-         Body::of("/users/@me", b"{\"id\":\"1\"}").text.as_deref(),
+         Body::of("/users/@me", b"{\"id\":\"1\"}").view(false).text,
          Some("{\"id\":\"1\"}")
       );
       let big = Body::of("/x", &vec![b'a'; MAX_BODY + 1]);

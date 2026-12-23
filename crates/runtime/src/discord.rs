@@ -954,7 +954,7 @@ pub fn watch_logged(
    let Some(path) = api_path(url) else {
       return watched;
    };
-   let Some(id) = crate::traffic::start(method, path, headers, body) else {
+   let Some(id) = crate::traffic::start(method, url, headers, body) else {
       return watched;
    };
    let mut in_flight = watched.unwrap_or_else(|| {
