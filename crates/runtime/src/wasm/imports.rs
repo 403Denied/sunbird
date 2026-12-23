@@ -1128,7 +1128,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
       }
       lock(&current).changed = false;
       let lease = Lease::new(&current, true);
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking(name, async |accessor, exports| {
          let Some(handler) = exports.rewrite.as_ref() else {
             return Ok(Verdict::Keep);
          };
@@ -1475,7 +1475,7 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
          continue;
       };
       let input = current.clone();
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("message send", async |accessor, exports| {
          let Some(handler) = exports.messages.as_ref() else {
             return Ok(SendVerdict::Keep);
          };
@@ -1548,7 +1548,7 @@ pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -
          continue;
       }
       let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("gateway send", async |accessor, exports| {
          let Some(handler) = exports.gateway_send.as_ref() else {
             return Ok(FrameVerdict::Keep);
          };
@@ -2173,7 +2173,7 @@ pub fn intercept_request_holding(
       };
       let request = endpoint::request(method_enum, path);
       let (lease, body) = body_of(Arc::new(current.clone()), true);
-      let verdict = session.blocking(async |accessor, exports| {
+      let verdict = session.blocking("HTTP request", async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
             return Ok((RequestVerdict::Keep, Hold::None));
          };

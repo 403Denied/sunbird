@@ -101,7 +101,7 @@ pub fn emoji(emoji: u64, channel: Option<u64>) -> Option<String> {
    hooks(Picker::Emoji).into_iter().find_map(|(session, tag)| {
       session
          .upgrade()?
-         .blocking(async |accessor, exports| {
+         .blocking("emoji pick", async |accessor, exports| {
             match exports.messages.as_ref() {
                Some(handler) => handler.call_on_emoji_pick(accessor, tag, emoji, place).await,
                None => Ok(None),
@@ -121,7 +121,7 @@ pub fn sticker(sticker: u64, channel: Option<u64>) -> bool {
    hooks(Picker::Sticker).into_iter().any(|(session, tag)| {
       session.upgrade().is_some_and(|session| {
          session
-            .blocking(async |accessor, exports| {
+            .blocking("sticker pick", async |accessor, exports| {
                match exports.messages.as_ref() {
                   Some(handler) => {
                      handler
