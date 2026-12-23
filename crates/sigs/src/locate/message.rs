@@ -522,25 +522,34 @@ pub fn message_times(ix: &Index<'_>, row: &MessageRow, body: &MessageBody) -> Fo
 /// included.
 pub const TIME_ARGS: usize = 9;
 
+struct ViewStores {
+   stores:    Vec<(usize, Reg, isize)>,
+   stored_id: Option<usize>,
+}
+
 /// The 8-byte stores into the returned view, as each step's index, the
-/// register stored and the view's offset, when `steps` read the row's message
-/// and id off the first argument.
-fn view_stores(isa: Isa, steps: &[Step], row: &MessageRow) -> Option<Vec<(usize, Reg, isize)>> {
-   let (mut rc, mut id) = (false, false);
+/// register stored and the view's offset, plus the unique view offset where
+/// `row.id` is stored when dataflow tracks it.
+fn view_stores(isa: Isa, steps: &[Step], row: &MessageRow) -> Option<ViewStores> {
+   let (mut rc, mut id_loads) = (false, Vec::<(usize, Reg)>::new());
+   let mut index = 0;
    flow::follow(isa, steps, isa.slot_arg(0)?, |step, holds| {
       if let Op::Load {
+         reg,
          base,
          offset,
          size: 8,
-         ..
       } = step.op
          && holds(base)
       {
          rc |= usize::try_from(offset) == Ok(row.rc);
-         id |= usize::try_from(offset) == Ok(row.id);
+         if usize::try_from(offset) == Ok(row.id) {
+            id_loads.push((index, reg));
+         }
       }
+      index += 1;
    });
-   if !(rc && id) {
+   if !rc || id_loads.is_empty() {
       return None;
    }
    let mut stores = Vec::<(usize, Reg, isize)>::new();
@@ -563,7 +572,27 @@ fn view_stores(isa: Isa, steps: &[Step], row: &MessageRow) -> Option<Vec<(usize,
       }
       index += 1;
    });
-   Some(stores)
+   let mut stored_ids = Vec::<usize>::new();
+   for (load_at, load_reg) in id_loads {
+      let mut at = load_at + 1;
+      flow::follow(isa, &steps[load_at + 1..], load_reg, |_, holds| {
+         for &(_, value, offset) in stores.iter().filter(|&&(index, ..)| index == at) {
+            if holds(value)
+               && let Ok(offset) = usize::try_from(offset)
+            {
+               stored_ids.push(offset);
+            }
+         }
+         at += 1;
+      });
+   }
+   stored_ids.sort_unstable();
+   stored_ids.dedup();
+   let stored_id = match stored_ids.as_slice() {
+      [only] => Some(*only),
+      _ => None,
+   };
+   Some(ViewStores { stores, stored_id })
 }
 
 /// [`MessageTimes`] when `func` is the builder.
@@ -581,12 +610,13 @@ fn times(
    let (first, sret) = (isa.slot_arg(0)?, isa.sret());
    let steps = super::framed_steps(func);
 
-   let stores = view_stores(isa, &steps, row)?;
-   let message_id = isize::try_from(body.message_id).ok()?;
-   let direct_id = stores.iter().any(|&(_, _, offset)| offset == message_id);
-   if !direct_id && !matches!(isa, Isa::X86_64 { win64: true }) {
-      return None;
-   }
+   let ViewStores { stores, stored_id } = view_stores(isa, &steps, row)?;
+   let body_id = isize::try_from(body.message_id).ok()?;
+   let direct_id = stores.iter().any(|&(_, _, offset)| offset == body_id);
+   // Prefer the view offset where `row.id` is actually stored (Windows 2.0.101989
+   // moved `MessageView::message_id` off `MessageBody::message_id`), falling back
+   // to `body.message_id` only when the builder writes there directly.
+   let message_id = stored_id.or_else(|| direct_id.then_some(body.message_id))?;
 
    // Calls returning into a frame slot, with the slot of the `String` their
    // source argument points at (from 101652 it is that string's own pointer)
@@ -652,7 +682,7 @@ fn times(
          .find_map(|&(.., to)| field(to))
          .or_else(|| field(slot))
    };
-   let (header, tooltip) = time_fields(&calls, result, body.message_id, direct_id)?;
+   let (header, tooltip) = time_fields(&calls, result, message_id, direct_id)?;
    let registers = (0..16).take_while(|&n| isa.arg(n).is_some()).count();
    Some(MessageTimes {
       func: func.start,
@@ -660,7 +690,7 @@ fn times(
       args: super::stack_arity(ix, func).unwrap_or(registers) + usize::from(isa == Isa::Aarch64),
       header,
       tooltip,
-      message_id: body.message_id,
+      message_id,
    })
 }
 

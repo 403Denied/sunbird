@@ -148,19 +148,24 @@ unsafe extern "C" fn build(
    reason = "the view's fields are word aligned"
 )]
 unsafe fn rewrite(view: *mut u8, found: &MessageTimes, formats: &Timestamps) {
+   /// Earliest plausible message timestamp (April 2015, before Discord launched).
+   /// Guards against non-snowflake words (such as heap addresses) formatting as 1/1/15.
+   const EARLIEST_SECS: i64 = 1_430_000_000;
    // SAFETY: the id is a `u64` field of the view.
    let id = unsafe { view.add(found.message_id).cast::<u64>().read_unaligned() };
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .ok()
       .and_then(|now| i64::try_from(now.as_secs()).ok());
-   let (Some(now), Ok(secs), false) = (
+   let (Some(now), Ok(secs)) = (
       now,
       i64::try_from(((id >> 22) + DISCORD_EPOCH) / 1000),
-      id >> 22 == 0,
    ) else {
       return;
    };
+   if secs < EARLIEST_SECS {
+      return;
+   }
    if let Some(text) = formats.header(secs, now, local_offset) {
       // SAFETY: the header is a `String` field of the view.
       unsafe { crate::builtins::replace_string(view.add(found.header), &text) };
