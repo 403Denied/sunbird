@@ -58,6 +58,7 @@ use rquickjs::{
    JsLifetime,
    Object,
    Runtime,
+   TypedArray,
    Value,
    function::{
       Opt,
@@ -1198,6 +1199,7 @@ fn api<'js>(
          },
       )?,
    )?;
+   api.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
    let owner = plugin.to_owned();
    api.set(
       "sleep",
@@ -1209,6 +1211,23 @@ fn api<'js>(
       })?,
    )?;
    Ok(api)
+}
+
+/// `phoenix.randomBytes`, from the operating system's secure source.
+fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, u8>> {
+   /// As much as `crypto.getRandomValues` gives in one call.
+   const MAX: usize = 65_536;
+   if length > MAX {
+      return Err(Exception::throw_range(
+         &ctx,
+         &format!("randomBytes gives at most {MAX} bytes"),
+      ));
+   }
+   let mut bytes = vec![0; length];
+   getrandom::fill(&mut bytes)
+      .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+   // Copied so that the bytes count toward the engine's heap limit.
+   TypedArray::new_copy(ctx, &bytes)
 }
 
 /// `phoenix.log`, whose lines carry the plugin's name.
@@ -1357,6 +1376,24 @@ pub fn load_plugins(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn random_bytes_differ_and_are_bounded() {
+      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.with(|ctx| {
+         let bytes = Function::new(ctx.clone(), random_bytes).unwrap();
+         let holds = |code: &str| {
+            let check = ctx.eval::<Function<'_>, _>(code).unwrap();
+            check.call::<_, bool>((bytes.clone(),)).unwrap()
+         };
+         assert!(holds("(bytes) => bytes(32) instanceof Uint8Array && bytes(32).length === 32"));
+         assert!(holds("(bytes) => bytes(32).join() !== bytes(32).join()"));
+         assert!(holds("(bytes) => bytes(0).length === 0"));
+         assert!(holds(
+            "(bytes) => [65537, -1].every((n) => { try { bytes(n); } catch { return true; } })"
+         ));
+      });
+   }
 
    #[test]
    fn folder_icons_move_into_better_folders_once() {

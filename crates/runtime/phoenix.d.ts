@@ -1103,6 +1103,9 @@ declare namespace Phoenix {
     /// redirectHosts limits redirects to these exact HTTPS hosts on port 443. [] refuses all.
     /// Supplying this option on iOS rejects the request before sending.
     fetch(url: string, init?: FetchInit & { redirectHosts?: string[] }): Promise<FetchResponse>;
+    /// `length` bytes from the system's secure random source, at most 65536 a call. QuickJS has no
+    /// `crypto`, and `Math.random` is not fit for keys.
+    randomBytes(length: number): Uint8Array;
     /// Resolves after `ms` milliseconds, at most an hour. QuickJS has no `setTimeout`.
     sleep(ms: number): Promise<void>;
     /// Discord's API through the app's own HTTP client, with the app's session headers. Paths are
