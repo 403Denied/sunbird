@@ -822,6 +822,9 @@ impl RenderContext {
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+   /// The message of the row this thread rendered last.
+   #[cfg(x86_desktop)]
+   static RENDERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether chat rows are wrapped, which a press inside one needs to name its
@@ -834,6 +837,14 @@ pub fn wraps_chat_rows() -> bool {
 /// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
    RENDERING.with(std::cell::Cell::get)
+}
+
+/// The message whose row was rendered last on this thread. GPUI lays a row out
+/// before it renders the next, so this is the message of a component that
+/// renders while its row is laid out.
+#[cfg(x86_desktop)]
+pub fn last_rendered_message_id() -> u64 {
+   RENDERED.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
@@ -1081,6 +1092,8 @@ unsafe extern "C" fn render_row_detour(
       }
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
+   #[cfg(x86_desktop)]
+   RENDERED.with(|slot| slot.set(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe {

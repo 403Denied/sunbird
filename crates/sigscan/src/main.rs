@@ -688,6 +688,14 @@ fn check(
                      )
                   })
             });
+            checks.report("zoom", || {
+               header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())
+                  .and_then(|header| locate::header::name_style(ix, header))
+                  .and_then(|style| locate::header::zoom(ix, style.scale))
+                  .map(|zoom| format!("read {}, setting {:#x}", at(zoom.read), zoom.setting))
+            });
             checks.report("node style", || {
                let header = header
                   .as_ref()

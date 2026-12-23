@@ -282,6 +282,39 @@ pub fn chrome_px(px: f32) -> f32 {
    CHROME.get().map_or(px, |scale| unsafe { scale.apply(px) })
 }
 
+/// Reads Discord's zoom alone, and the setting it reads.
+#[cfg(x86_desktop)]
+static ZOOM: OnceLock<(ReadFn, usize)> = OnceLock::new();
+
+/// Takes Discord's zoom for [`zoom_px`], where it is found.
+#[cfg(x86_desktop)]
+pub fn locate_zoom(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::ZOOM.get(ix) {
+      Ok(zoom) => {
+         // SAFETY: the locator found this reader in Discord's own scale.
+         let read = unsafe { std::mem::transmute::<usize, ReadFn>(zoom.read) };
+         let _ = ZOOM.set((read, zoom.setting));
+      },
+      Err(err) => {
+         log::warn!("zoom: {err}");
+         locate_chrome_scale(ix);
+      },
+   }
+}
+
+/// `px` at Discord's zoom alone, as the buttons it draws on media are:
+/// [`chrome_px`] can carry the chat font size too, as rems do. Only the UI
+/// thread may call it, from a render.
+#[cfg(x86_desktop)]
+pub fn zoom_px(px: f32) -> f32 {
+   ZOOM.get().map_or_else(
+      || chrome_px(px),
+      // SAFETY: called from a render on the UI thread, as Discord's own
+      // renders call the reader with this setting.
+      |&(read, setting)| px * unsafe { read(setting as *const c_void) },
+   )
+}
+
 /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
 /// the color.
 #[repr(C)]

@@ -178,6 +178,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let _ = FOUND.set(found);
+   crate::headers::locate_zoom(ix);
    // Installation runs before Discord starts its threads, and each locator
    // checks the ABI its detour below takes.
    install_render(image, &found);
@@ -579,9 +580,11 @@ extern "C" fn accessory(
    // The star is drawn wherever it is allowed and fades in while `selected`,
    // the pointer being over the media, and plugin buttons with it.
    if allowed != 0 {
-      let item = RENDERING_MEDIA.get().map_or(0, |media| media.item.addr());
+      // `id` only counts the media of one message. The selector runs as the
+      // row is laid out, after the attachment renderer has returned.
+      let message = crate::accessories::last_rendered_message_id();
       // SAFETY: the selector initialized its return slot on the UI thread.
-      unsafe { crate::media_actions::decorate(out, (item, id), selected != 0) };
+      unsafe { crate::media_actions::decorate(out, (message, id), selected != 0) };
    }
    out
 }

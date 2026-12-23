@@ -35,6 +35,7 @@ use crate::{
       RawAnyElement,
       RcFnVtbl,
    },
+   headers::zoom_px,
    modal,
 };
 
@@ -42,10 +43,14 @@ const POSITION_ABSOLUTE: u8 = 1;
 const CURSOR_POINTING_HAND: u8 = 5;
 const ALIGN_CENTER: u8 = 4;
 /// Where the row starts: past the star, which sits 6px in and is 32px wide.
+/// These, like the star's own, are sizes at 100% zoom, for [`zoomed`].
 const TOP_PX: f32 = 6.0;
 const LEFT_PX: f32 = 42.0;
 const BUTTON_PX: f32 = 32.0;
+const PADDING_PX: f32 = 6.0;
+const CORNER_PX: f32 = 5.0;
 const ICON_PX: f32 = 20.0;
+const GAP_PX: f32 = 4.0;
 /// How long a row noted for a press stays the press's, well past one
 /// dispatch.
 const PRESS_WINDOW: Duration = Duration::from_millis(250);
@@ -58,6 +63,10 @@ const SLIDE_PX: f32 = 16.0;
 /// undrawn before a change to it counts as made out of sight.
 const MAX_FOLLOWED: usize = 64;
 const STALE: Duration = Duration::from_millis(500);
+
+/// A message and which of its media, the pair Discord's own hover state names
+/// media by.
+type Media = (u64, usize);
 
 struct Button {
    action: u64,
@@ -137,7 +146,7 @@ fn pressed_row(event: *const c_void) -> Option<u64> {
 /// How far the buttons of one media have followed its star.
 #[derive(Clone, Copy)]
 struct Followed {
-   media: (usize, usize),
+   media: Media,
    /// Whether the star is to show, since when, and how opaque and how far
    /// slid in the buttons were then, each from 0 to 1.
    shown: bool,
@@ -190,12 +199,29 @@ impl Followed {
 /// Steps the buttons of `media` toward `shown`, the state the star follows,
 /// and returns how opaque and how far slid in they are now, `None` while
 /// they are out.
-fn follow(media: (usize, usize), shown: bool) -> Option<(f32, f32)> {
-   let now = Instant::now();
+fn follow(media: Media, shown: bool) -> Option<(f32, f32)> {
    let mut followed = FOLLOWED.lock().unwrap_or_else(PoisonError::into_inner);
+   let (drawn, moving) = step(&mut followed, media, shown, Instant::now());
+   drop(followed);
+   if moving {
+      // Nothing else draws while the pointer rests: the star's own transition
+      // is off under reduced motion, and may have started before this one.
+      crate::accessories::redraw();
+   }
+   drawn
+}
+
+/// [`follow`] at `now`, and whether the buttons are still on their way, so
+/// another draw must come. The last one asked for finds them arrived.
+fn step(
+   followed: &mut Vec<Followed>,
+   media: Media,
+   shown: bool,
+   now: Instant,
+) -> (Option<(f32, f32)>, bool) {
    let Some(at) = followed.iter().position(|one| one.media == media) else {
       if !shown {
-         return None;
+         return (None, false);
       }
       if followed.len() >= MAX_FOLLOWED {
          // The one drawn longest ago makes room.
@@ -212,28 +238,19 @@ fn follow(media: (usize, usize), shown: bool) -> Option<(f32, f32)> {
          slide: 0.0,
          drawn: now,
       });
-      drop(followed);
-      crate::accessories::redraw();
-      return Some((0.0, 0.0));
+      return (Some((0.0, 0.0)), true);
    };
    if !followed[at].redrawn(shown, now) {
       followed.swap_remove(at);
-      return None;
+      return (None, false);
    }
    let one = followed[at];
-   let (fade, slide) = one.at(now);
    let settled = one.settled(now);
    if settled && !shown {
       followed.swap_remove(at);
-      return None;
+      return (None, false);
    }
-   drop(followed);
-   if !settled {
-      // The star's transition has Discord draw these frames, except where
-      // reduced motion turns it off.
-      crate::accessories::redraw();
-   }
-   Some((fade, slide))
+   (Some(one.at(now)), !settled)
 }
 
 /// Puts the buttons beside the star the selector wrote to `out`, an
@@ -243,7 +260,7 @@ fn follow(media: (usize, usize), shown: bool) -> Option<(f32, f32)> {
 /// # Safety
 ///
 /// `out` is the selector's initialized return slot, on the UI thread.
-pub unsafe fn decorate(out: *mut u8, media: (usize, usize), shown: bool) {
+pub unsafe fn decorate(out: *mut u8, media: Media, shown: bool) {
    // SAFETY: `None` is a zero first word, else `out` holds the element.
    if !active() || unsafe { out.cast::<u64>().read_unaligned() } == 0 {
       return;
@@ -252,16 +269,16 @@ pub unsafe fn decorate(out: *mut u8, media: (usize, usize), shown: bool) {
       return;
    };
    let buttons = BUTTONS.read().unwrap_or_else(PoisonError::into_inner);
-   let Some(mut row) = gpui::h_row(4.0, false) else {
+   let Some(mut row) = gpui::h_row(zoom_px(GAP_PX), false) else {
       return;
    };
    gpui::style_div(&mut row, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(
          s.at.inset[0],
-         gpui::gpui_px(SLIDE_PX.mul_add(slide - 1.0, TOP_PX)),
+         zoomed(SLIDE_PX.mul_add(slide - 1.0, TOP_PX)),
       );
-      s.length(s.at.inset[3], gpui::gpui_px(LEFT_PX));
+      s.length(s.at.inset[3], zoomed(LEFT_PX));
       s.float(s.at.opacity, fade);
    });
    for button in buttons.iter() {
@@ -292,21 +309,27 @@ pub unsafe fn decorate(out: *mut u8, media: (usize, usize), shown: bool) {
    }
 }
 
+/// The encoded length of `px` as the star scales its own, which leaves out the
+/// chat font size that rems carry in a message.
+fn zoomed(px: f32) -> u64 {
+   gpui::gpui_px(zoom_px(px))
+}
+
 fn element(button: &Button) -> Option<RawAnyElement> {
    let mut cell = gpui::raw_div()?;
    gpui::style_div(&mut cell, |s| {
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.length(s.at.size[0], gpui::gpui_px(BUTTON_PX));
-      s.length(s.at.size[1], gpui::gpui_px(BUTTON_PX));
-      s.lengths(&s.at.padding, gpui::gpui_px(6.0));
-      s.lengths(&s.at.corner_radii, gpui::gpui_px(5.0));
+      s.length(s.at.size[0], zoomed(BUTTON_PX));
+      s.length(s.at.size[1], zoomed(BUTTON_PX));
+      s.lengths(&s.at.padding, zoomed(PADDING_PX));
+      s.lengths(&s.at.corner_radii, zoomed(CORNER_PX));
       s.solid_background(gpui::argb_to_hsla(0xCC00_0000));
    });
    let white = gpui::argb_to_hsla(0xFFFF_FFFF);
    let mut content = button
       .icon
-      .and_then(|icon| gpui::svg_any(icon, gpui::gpui_px(ICON_PX), white))
+      .and_then(|icon| gpui::svg_any(icon, zoomed(ICON_PX), white))
       .or_else(|| gpui::str_to_any(&button.label))?;
    gpui::push_any(&mut cell, &mut content);
    // The action's id is never 0, so the data pointer is never null.
@@ -365,11 +388,13 @@ unsafe fn press(
 #[cfg(test)]
 mod tests {
    use super::{
+      Duration,
       FADE,
       Followed,
       Instant,
       SLIDE,
       STALE,
+      step,
    };
 
    #[test]
@@ -449,5 +474,50 @@ mod tests {
       assert!(one.redrawn(true, back));
       assert_eq!(one.at(back), (0.0, 0.0));
       assert_eq!(one.at(back + FADE), (1.0, 0.5));
+   }
+
+   /// How far apart frames are, and two pictures' draws within one.
+   const FRAME: Duration = Duration::from_millis(16);
+   const NEXT: Duration = Duration::from_millis(2);
+
+   #[test]
+   fn the_first_pictures_of_other_messages_leave_the_hovered_one_alone() {
+      let start = Instant::now();
+      let mut followed = Vec::new();
+      let mut frame = start;
+      loop {
+         let mut moving = false;
+         let mut hovered = None;
+         for message in 1..=3 {
+            let now = frame + NEXT * message;
+            let shown = message == 2;
+            let (drawn, more) = step(&mut followed, (u64::from(message), 0), shown, now);
+            moving |= more;
+            if shown {
+               hovered = drawn;
+            } else {
+               assert_eq!(drawn, None);
+            }
+         }
+         // The pointer rests, so only a draw asked for comes.
+         if !moving {
+            assert_eq!(hovered, Some((1.0, 1.0)));
+            break;
+         }
+         frame += FRAME;
+         assert!(frame < start + SLIDE * 2, "still at {hovered:?}");
+      }
+      assert_eq!(followed.len(), 1);
+   }
+
+   #[test]
+   fn buttons_ask_for_draws_until_they_are_out() {
+      let start = Instant::now();
+      let mut followed = vec![hovered(start)];
+      let left = start + FRAME;
+      assert_eq!(step(&mut followed, (1, 2), false, left), (Some((1.0, 1.0)), true));
+      assert_eq!(step(&mut followed, (1, 2), false, left + FADE), (Some((0.0, 0.5)), true));
+      assert_eq!(step(&mut followed, (1, 2), false, left + SLIDE), (None, false));
+      assert!(followed.is_empty());
    }
 }
