@@ -104,6 +104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "clip-upload"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "collapse-channels"
 version = "0.2.1"
 dependencies = [

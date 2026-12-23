@@ -15,6 +15,7 @@ mod blur_nsfw;
 mod call_timer;
 mod character_counter;
 mod clear_urls;
+mod clip_upload;
 mod collapse_channels;
 mod copy_user_urls;
 mod ctrl_enter_send;

@@ -91,6 +91,7 @@ use rquickjs::{
 };
 
 use crate::{
+   RawRequest,
    app::Api,
    discord::Discord,
 };
@@ -103,6 +104,7 @@ type Delivery = Box<dyn FnOnce() + Send>;
 struct State {
    query:    Option<[Delivery; 2]>,
    answer:   Option<Delivery>,
+   fetch:    Option<Delivery>,
    drawn:    Option<(u64, Arc<str>)>,
    trace:    Vec<String>,
    /// How many holds were handed out.
@@ -144,6 +146,8 @@ struct State {
    parallel: bool,
    /// The URLs the plugins asked of them, oldest first.
    fetched:  Vec<String>,
+   /// Every request the plugins made, there and to Discord, oldest first.
+   raw:      Vec<RawRequest>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
    /// The custom Home DM list layout when a plugin holds it.
@@ -290,6 +294,7 @@ impl Recorder {
          State {
             query:    None,
             answer:   None,
+            fetch:    None,
             drawn:    None,
             trace:    Vec::new(),
             holds:    0,
@@ -316,6 +321,7 @@ impl Recorder {
             switch:   None,
             parallel: false,
             fetched:  Vec::new(),
+            raw:      Vec::new(),
             panel:    None,
             dm_list:  None,
             lens:     None,
@@ -343,6 +349,10 @@ impl Recorder {
 
    pub fn before_answer(&self, deliver: Delivery) {
       self.with(|state| state.answer = Some(deliver));
+   }
+
+   pub fn on_fetch(&self, deliver: Delivery) {
+      self.with(|state| state.fetch = Some(deliver));
    }
 
    pub fn draw(&self, id: u64, message: String) {
@@ -461,6 +471,10 @@ impl Recorder {
 
    pub fn fetched(&self) -> Vec<String> {
       self.with(|state| state.fetched.clone())
+   }
+
+   pub fn raw_requests(&self) -> Vec<RawRequest> {
+      self.with(|state| state.raw.clone())
    }
 
    pub fn pick_sound(&self, result: Result<bool, UiRefusal>) {
@@ -596,9 +610,20 @@ impl Platform for Recorder {
       record(format!("http {} {}", request.method, request.url));
       self.with(|state| {
          state.fetched.push(request.url.clone());
+         state.raw.push(RawRequest {
+            method:  request.method.clone(),
+            url:     request.url.clone(),
+            headers: request.headers.clone(),
+            body:    request.body.clone().unwrap_or_default(),
+         });
          if let Some(user) = state.switch.take() {
             state.front = user;
          }
+      });
+      if let Some(deliver) = self.with(|state| state.fetch.take()) {
+         deliver();
+      }
+      self.with(|state| {
          state
             .web
             .iter()
@@ -656,7 +681,7 @@ impl Platform for Recorder {
       &self,
       method: &str,
       path: &str,
-      _headers: Vec<(String, String)>,
+      headers: Vec<(String, String)>,
       body: Vec<u8>,
    ) -> Result<Response, DiscordError> {
       record(format!(
@@ -664,6 +689,14 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      self.with(|state| {
+         state.raw.push(RawRequest {
+            method: method.to_owned(),
+            url: path.to_owned(),
+            headers,
+            body,
+         });
+      });
       if let Some(deliver) = self.with(|state| state.answer.take()) {
          deliver();
       }
