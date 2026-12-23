@@ -1,5 +1,6 @@
 pub mod background;
 pub mod commands;
+mod files;
 mod hooks;
 pub mod http;
 mod intercept;
@@ -84,6 +85,7 @@ use crate::{
    gateway,
    io_error,
    js::{
+      files::files_object,
       hooks::{
          Hook,
          add_gateway_api,
@@ -1189,6 +1191,9 @@ fn api<'js>(
       api.set("stores", stores_object(ctx, plugin)?)?;
    }
    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
+   if permissions.allows(Permission::Files) {
+      api.set("files", files_object(ctx, plugin)?)?;
+   }
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    api.set(

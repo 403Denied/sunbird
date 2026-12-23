@@ -128,6 +128,39 @@ impl Output {
    }
 }
 
+/// Asks where to save `bytes` and writes them to a new file. Returns its name,
+/// or `None` when the user cancelled. Blocks.
+pub fn save_bytes(suggested: &str, bytes: &[u8]) -> Result<Option<String>, &'static str> {
+   let save = || {
+      let platform = desktop()?;
+      let choice = platform.save_path(&filename(suggested)?);
+      let Some(path) = choice.map_err(|_| Error::Dialog)? else {
+         return Ok(None);
+      };
+      if !path.is_absolute() {
+         return Err(Error::Dialog);
+      }
+      let output = Output::create(&path)?;
+      if let Err(err) = (&*output.file).write_all(bytes) {
+         // Half a file is no use, and would block another try. Windows
+         // removes a file only once it is closed.
+         drop(output);
+         let _ = fs::remove_file(&path);
+         return Err(err.into());
+      }
+      Ok(Some(output.name))
+   };
+   save().map_err(|err| {
+      match err {
+         Error::NotOnThisPlatform => "saving files works on desktop only",
+         Error::InvalidName => "not a file name",
+         Error::AlreadyExists => "a file of that name is there already",
+         Error::Disk => "the file could not be written",
+         Error::Dialog => "the Save As dialog could not be shown",
+      }
+   })
+}
+
 impl files::Host for Guest {
    fn new_folder(&mut self) -> Result<Resource<Folder>, Error> {
       desktop()?;
