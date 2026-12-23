@@ -507,7 +507,8 @@ impl Patches {
          self.seen.menu_on = self.held_row(node, index);
       }
       if event == LONG_PRESS {
-         // Categories and DMs report their own hold, where a channel's row does.
+         // Categories, DMs and media in a message report their own hold, where
+         // a channel's or message's row does.
          self.seen.menu_on = self
             .mirror
             .accessibility_id(node)
@@ -515,7 +516,8 @@ impl Patches {
                aids::snowflake(aid, aids::CATEGORY_ROW_PREFIX)
                   .or_else(|| aids::snowflake(aid, aids::DM_ROW_PREFIX))
             })
-            .map(|channel| Place::Channel(channel.to_owned()));
+            .map(|channel| Place::Channel(channel.to_owned()))
+            .or_else(|| self.message_around(node));
       }
    }
 
@@ -530,6 +532,21 @@ impl Patches {
       {
          self.seen.menu_on = None;
       }
+   }
+
+   /// The message whose row holds `node`.
+   fn message_around(&self, node: i32) -> Option<Place> {
+      let mut row = node;
+      for _ in 0..16 {
+         let parent = self.mirror.parent(row)?;
+         if self.mirror.accessibility_id(row) == Some(aids::MESSAGE_ROW)
+            && self.mirror.is_row_list(parent)
+         {
+            return self.row_place(parent, self.mirror.row_index(parent, row)?);
+         }
+         row = parent;
+      }
+      None
    }
 
    /// The message in row `index` of list `node`. A row without a message id
@@ -564,5 +581,76 @@ impl Patches {
          }
       }
       None
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_ui_mobile::{
+      Op,
+      ViewKind,
+   };
+
+   use super::*;
+
+   fn view(id: i32, aid: &str) -> Op {
+      Op::Create {
+         id,
+         kind: ViewKind::View,
+         props: vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))],
+      }
+   }
+
+   fn kids(id: i32, ids: &[i32]) -> Op {
+      Op::Children {
+         id,
+         ids: ids.to_vec(),
+      }
+   }
+
+   #[test]
+   fn a_hold_on_media_opens_the_menu_of_its_message() {
+      const MESSAGE: &str = "100000000000000001";
+      let mut patches = Patches::default();
+      patches.mirror.apply(
+         &[
+            Op::Root { id: 1 },
+            view(1, ""),
+            Op::Create {
+               id:    2,
+               kind:  ViewKind::List,
+               props: vec![(prop!("first"), Value::I32(5))],
+            },
+            // The second row is grouped under the first one's author, so
+            // nothing in it holds an id.
+            view(10, aids::MESSAGE_ROW),
+            view(11, &format!("message.author:{MESSAGE}")),
+            view(12, ""),
+            view(20, aids::MESSAGE_ROW),
+            view(21, ""),
+            view(30, &format!("{}{MESSAGE}", aids::DM_ROW_PREFIX)),
+            view(40, ""),
+            kids(10, &[11, 12]),
+            kids(20, &[21]),
+            kids(2, &[10, 20, 30]),
+            kids(1, &[2, 40]),
+         ],
+         true,
+      );
+      let mut held = |node| {
+         patches.hold_before_menu(node, LONG_PRESS, &Value::Null);
+         patches.seen.menu_on.clone()
+      };
+
+      assert_eq!(held(12), Some(Place::Message(MESSAGE.to_owned())));
+      assert_eq!(
+         held(21),
+         Some(Place::MessageNear {
+            anchor: MESSAGE.to_owned(),
+            offset: 1,
+         })
+      );
+      assert_eq!(held(30), Some(Place::Channel(MESSAGE.to_owned())));
+      assert_eq!(held(40), None);
    }
 }
