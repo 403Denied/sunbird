@@ -841,8 +841,9 @@ impl rewrite::Host for Guest {
       json: String,
    ) -> Result<(), gateway::GatewayError> {
       let target = Destination {
-         front: target.front,
-         store: target.store,
+         front:  target.front,
+         store:  target.store,
+         behind: false,
       };
       if !target.active() {
          return Err(gateway::GatewayError::TooLate);
@@ -1352,12 +1353,17 @@ impl messages::Host for Guest {
       let Some(channel) = place.channel.map(|id| id.to_string()) else {
          return Ok(None);
       };
-      // A composer has no source gateway event to identify a store among several.
-      let Some(front) = crate::account::current_user() else {
+      let Some((front, platform)) = crate::account::current_user().zip(crate::platform()) else {
          return Ok(None);
       };
-      let target = Destination { front, store: None };
-      if !target.active() {
+      // A composer has no source event, so the account in front names the
+      // store.
+      let target = Destination {
+         front,
+         store: None,
+         behind: false,
+      };
+      if !target.active() || !platform.composes_as(front) {
          return Ok(None);
       }
       let guild = place.guild.map(|id| id.to_string());
@@ -1371,7 +1377,10 @@ impl messages::Host for Guest {
          return Ok(None);
       };
       Ok(Some(self.table.push(LocalMessage {
-         target,
+         target: Destination {
+            behind: true,
+            ..target
+         },
          channel,
          id,
       })?))

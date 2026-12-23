@@ -137,7 +137,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 static NEXT_QUEUED_ID: AtomicU64 = AtomicU64::new(1);
 /// How long a queued event waits for each signed-in account's store. Desktop
 /// keeps one store and one gateway per account. Unscoped events go to every
-/// store, while scoped events go only to their source.
+/// store, while scoped events go only to their source or the account in front.
 pub(crate) const QUEUE_TTL: Duration = Duration::from_secs(60);
 /// How long a platform may deliver an injected frame for a queued event: short
 /// so a frame queued while no socket is open cannot land on the next one's
@@ -166,14 +166,21 @@ pub(crate) fn store_id(store: usize) -> u64 {
 #[derive(Clone, Copy)]
 pub(crate) struct Destination {
    pub front: u64,
+   /// The source event's store. None is the one `front` runs on, looked up as
+   /// each event is delivered: signing out and in again can move an account to
+   /// a new store or leave its old one to another account.
    pub store: Option<u64>,
+   /// Whether it still goes there once another account is in front.
+   pub behind: bool,
 }
 
 impl Destination {
    pub fn active(self) -> bool {
       crate::account::current_user() == Some(self.front)
          && (self.store.is_some()
-            || crate::platform().is_some_and(|platform| platform.only_account(self.front)))
+            || crate::platform().is_some_and(|platform| {
+               platform.only_account(self.front) || platform.account_store(self.front).is_some()
+            }))
    }
 }
 
@@ -777,9 +784,14 @@ fn queue(
 }
 
 /// A queued preview must not survive a switch away and back on an idle gateway.
+/// Its removal does, to its own account's store.
 pub(crate) fn account_switched(user: u64) {
    let mut queue = QUEUE.lock().unwrap_or_else(PoisonError::into_inner);
-   queue.retain(|entry| entry.target.is_none_or(|target| target.front == user));
+   queue.retain(|entry| {
+      entry
+         .target
+         .is_none_or(|target| target.behind || target.front == user)
+   });
    QUEUED.store(!queue.is_empty(), Ordering::Release);
 }
 
@@ -804,13 +816,13 @@ fn drain_queue(
    // Unscoped events don't need an account lookup. A page of delayed updates
    // shares one reading of Discord's foreground account.
    let front = std::cell::LazyCell::new(crate::account::current_user);
-   let only = std::cell::LazyCell::new(|| {
-      front
-         .is_some_and(|user| crate::platform().is_some_and(|platform| platform.only_account(user)))
-   });
-   drain_for(queue, incoming, store, now, |target| {
-      *front == Some(target.front) && (target.store.is_some() || *only)
-   })
+   let runs_here = |user| {
+      crate::platform().is_some_and(|platform| {
+         (*front == Some(user) && platform.only_account(user))
+            || platform.account_store(user) == Some(store)
+      })
+   };
+   drain_for(queue, incoming, store, now, || *front, runs_here)
 }
 
 fn drain_for(
@@ -818,20 +830,24 @@ fn drain_for(
    incoming: Option<(EventId, &str)>,
    store: usize,
    now: Instant,
-   active: impl Fn(Destination) -> bool,
+   front: impl Fn() -> Option<u64>,
+   // Whether an account runs on `store`.
+   runs_here: impl Fn(u64) -> bool,
 ) -> (Arrival, Vec<Delivery>) {
    queue.retain_mut(|queued| {
       now.saturating_duration_since(queued.at) < QUEUE_TTL
          && !queued.cancelled()
-         && queued
-            .target
-            .is_none_or(|target| queued.done.is_empty() && active(target))
+         && queued.target.is_none_or(|target| {
+            queued.done.is_empty() && (target.behind || front() == Some(target.front))
+         })
    });
    let source = std::cell::LazyCell::new(|| store_id(store));
    let accepts = |queued: &Queued| {
-      queued
-         .target
-         .is_none_or(|target| target.store.is_none_or(|id| id == *source))
+      queued.target.is_none_or(|target| {
+         target
+            .store
+            .map_or_else(|| runs_here(target.front), |id| id == *source)
+      })
    };
 
    let (arrival, flush_len) = match incoming.and_then(|(event, data)| Some((event, marked(data)?)))
@@ -1415,22 +1431,67 @@ mod tests {
       entry.target = Some(Destination {
          front: 7,
          store: Some(store_id(10)),
+         behind: false,
       });
       let mut queue = vec![entry];
 
-      let active = |target: Destination| target.front == 7;
-      let (arrival, due) = drain_for(&mut queue, incoming, 20, now, active);
+      let front = || Some(7);
+      let runs_here = |_| unreachable!("a source names its store");
+      let (arrival, due) = drain_for(&mut queue, incoming, 20, now, front, runs_here);
       assert!(matches!(arrival, Arrival::Spent));
       assert!(due.is_empty());
-      let (arrival, due) = drain_for(&mut queue, None, 20, now, active);
+      let (arrival, due) = drain_for(&mut queue, None, 20, now, front, runs_here);
       assert!(matches!(arrival, Arrival::Other));
       assert!(due.is_empty());
-      let (arrival, due) = drain_for(&mut queue, incoming, 10, now, active);
+      let (arrival, due) = drain_for(&mut queue, incoming, 10, now, front, runs_here);
       assert!(matches!(arrival, Arrival::Queued(delivery, true) if delivery.data == "preview"));
       assert!(due.is_empty());
-      let (arrival, due) = drain_for(&mut queue, None, 10, now, active);
+      let (arrival, due) = drain_for(&mut queue, None, 10, now, front, runs_here);
       assert!(matches!(arrival, Arrival::Other));
       assert!(due.is_empty());
+   }
+
+   #[test]
+   fn a_preview_and_its_removal_reach_only_the_store_their_account_runs_on() {
+      let (delete, create) = event_ids();
+      let now = Instant::now();
+      let scoped = |id, event, behind| {
+         Queued {
+            target: Some(Destination {
+               front: 7,
+               store: None,
+               behind,
+            }),
+            ..queued(id, event, "preview", now)
+         }
+      };
+      // Account 7 runs on store 10 and account 8 on store 20.
+      let drain = |queue: &mut Vec<Queued>, incoming: Option<(EventId, &str)>, store, front| {
+         drain_for(
+            queue,
+            incoming,
+            store,
+            now,
+            || Some(front),
+            |user| [(7, 10), (8, 20)].contains(&(user, store)),
+         )
+      };
+      let frame = mark(1, "{}").unwrap();
+      let incoming = Some((create, frame.as_str()));
+
+      let mut queue = vec![scoped(1, create, false)];
+      let (arrival, due) = drain(&mut queue, incoming, 20, 7);
+      assert!(matches!(arrival, Arrival::Spent));
+      assert!(due.is_empty());
+      assert!(drain(&mut queue, None, 20, 7).1.is_empty());
+      let (arrival, _) = drain(&mut queue, incoming, 10, 7);
+      assert!(matches!(arrival, Arrival::Queued(delivery, true) if delivery.data == "preview"));
+
+      // With 8 in front, 7 gets no late preview and still loses its last one.
+      let mut queue = vec![scoped(2, create, false), scoped(3, delete, true)];
+      assert!(drain(&mut queue, None, 20, 8).1.is_empty());
+      let (_, due) = drain(&mut queue, None, 10, 8);
+      assert!(matches!(due.as_slice(), [delivery] if delivery.event == delete));
    }
 
    #[test]

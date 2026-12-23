@@ -1054,6 +1054,15 @@ impl Platform for Desktop {
       clients::only(user)
    }
 
+   fn account_store(&self, user: u64) -> Option<usize> {
+      clients::store_of(user)
+   }
+
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn composes_as(&self, user: u64) -> bool {
+      clients::only(user) || clients::draws(composer::input::drawn_pane(), user)
+   }
+
    fn runs_account(&self, user: u64) -> bool {
       clients::runs(user)
    }
@@ -1727,6 +1736,7 @@ impl Platform for Desktop {
    }
 
    fn gateway(&self, store: *mut c_void) {
+      clients::note_store(store.addr());
       // SAFETY: every registry handler takes the store state first, and this
       // runs inside one.
       unsafe { staff::apply(store) };

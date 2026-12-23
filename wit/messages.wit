@@ -20,7 +20,8 @@ interface messages {
    /// reach it in place of the Nitro ad.
    hook-sticker-picks: func(tag: u32) -> pick-hook;
    /// What the open channel's message box holds and nothing has sent yet, as the user typed it.
-   /// None while no message box is on screen, and where this build can't read one.
+   /// None while no message box of the account in front is on screen, and where this build can't
+   /// read one.
    composer-text: func() -> option<string>;
    /// True inside a send or request hook run by sent-as. Keep one-shot state for a real send.
    is-preview: func() -> bool;
