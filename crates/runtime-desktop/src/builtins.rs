@@ -128,7 +128,9 @@ const USER: usize = INTEGER + 3;
 const CHANNEL: usize = INTEGER + 4;
 const ROLE: usize = INTEGER + 5;
 const MENTIONABLE: usize = INTEGER + 6;
-const MAX_TEXT: usize = 4000;
+/// The most characters Discord takes in a text option.
+/// <https://docs.discord.com/developers/interactions/application-commands#application-command-object-application-command-option-structure>
+const MAX_TEXT: usize = 6000;
 /// A parsed option: a name `String`, then its value.
 const OPTION_SIZE: usize = 0x30;
 const OPTION_VALUE: usize = 0x18;
@@ -519,7 +521,9 @@ fn peek_text(addr: usize, most: usize) -> Option<String> {
    if len > most {
       return None;
    }
-   String::from_utf8(Os::read_memory(ptr, len)?).ok()
+   // On Linux a read stops at the first page it can't read.
+   let bytes = Os::read_memory(ptr, len).filter(|bytes| bytes.len() == len)?;
+   String::from_utf8(bytes).ok()
 }
 
 /// Hooks `$callee` with the detour `$detour`, keeping the original in `$orig`.
@@ -1612,7 +1616,10 @@ unsafe extern "C" fn execute(
          .iter()
          .find(|(_, command)| command.name.eq_ignore_ascii_case(name))?;
       let arguments = arguments(options as usize);
-      Some((command.clone(), chosen(&command.name, arguments)))
+      Some((
+         command.clone(),
+         arguments.map(|arguments| chosen(&command.name, arguments)),
+      ))
    });
    // SAFETY: forwards the executor's arguments, and with them its ownership of
    // the options.
@@ -1632,7 +1639,7 @@ unsafe extern "C" fn execute(
 }
 
 /// The run of `command` for this submit, run once and replayed after.
-fn ran(command: &Entry, arguments: Vec<Argument>) -> Done {
+fn ran(command: &Entry, arguments: Result<Vec<Argument>, String>) -> Done {
    let channel = Some(SUBMITTED.get())
       .filter(|&channel| channel != 0)
       .or_else(drawn_channel)
@@ -1731,12 +1738,18 @@ unsafe fn write_answer(
 
 /// Refuses values that don't fit, else runs `command` off Discord's thread,
 /// waiting [`RUN_WAIT`] at most for its text.
-fn start(command: &Entry, arguments: Vec<Argument>, channel: String) -> Done {
+fn start(command: &Entry, arguments: Result<Vec<Argument>, String>, channel: String) -> Done {
    let listed = listed(&command.parameters).cloned().collect::<Vec<_>>();
-   if let Err(why) = arguments::parse(&listed, Input::Picked(arguments.clone())) {
-      toast_later(format!("/{}: {why}", command.name));
-      return Done::Refused;
-   }
+   let fitting = arguments.and_then(|arguments| {
+      arguments::parse(&listed, Input::Picked(arguments.clone())).map(|_| arguments)
+   });
+   let arguments = match fitting {
+      Ok(arguments) => arguments,
+      Err(why) => {
+         toast_later(format!("/{}: {why}", command.name));
+         return Done::Refused;
+      },
+   };
    let command = command.clone();
    let handoff = Arc::new(Handoff {
       hand:  Mutex::new(Hand::Waiting),
@@ -2009,16 +2022,17 @@ fn chosen(command: &str, mut arguments: Vec<Argument>) -> Vec<Argument> {
 
 /// The parsed options read checked from the executor's `Vec` at `options`,
 /// each value tagged by a `String`'s capacity or a tag past it. One that
-/// doesn't read is left out for the plugin's parse to report.
-fn arguments(options: usize) -> Vec<Argument> {
+/// doesn't read is left out for the plugin's parse to report, but a text that
+/// is too long is an error, since nothing would tell of an optional one.
+fn arguments(options: usize) -> Result<Vec<Argument>, String> {
    if options == 0 {
-      return Vec::new();
+      return Ok(Vec::new());
    }
    let Some([_, items, len]) = peek::<3>(options) else {
-      return Vec::new();
+      return Ok(Vec::new());
    };
    if items == 0 || len > MAX_OPTIONS {
-      return Vec::new();
+      return Ok(Vec::new());
    }
    (0..len)
       .filter_map(|at| {
@@ -2032,10 +2046,19 @@ fn arguments(options: usize) -> Vec<Argument> {
             USER | MENTIONABLE => Value::User(payload as u64),
             CHANNEL => Value::Channel(payload as u64),
             ROLE => Value::Role(payload as u64),
-            cap if cap < INTEGER => Value::Text(peek_text(item + OPTION_VALUE, MAX_TEXT)?),
+            cap if cap < INTEGER => {
+               // UTF-8 takes four bytes a character at most, so a text past
+               // that needs no reading.
+               let [_, _, bytes] = peek_string(item + OPTION_VALUE)?;
+               let text = peek_text(item + OPTION_VALUE, 4 * MAX_TEXT);
+               if bytes > 4 * MAX_TEXT || text.as_ref()?.chars().count() > MAX_TEXT {
+                  return Some(Err(format!("{name} takes at most {MAX_TEXT} characters")));
+               }
+               Value::Text(text?)
+            },
             _ => return None,
          };
-         Some(Argument { name, value })
+         Some(Ok(Argument { name, value }))
       })
       .collect()
 }
@@ -2442,7 +2465,7 @@ mod tests {
             value,
          }
       };
-      assert_eq!(read, [
+      assert_eq!(read.unwrap(), [
          named("note", Value::Text(text.to_owned())),
          named("count", Value::Integer(-3)),
          named("ratio", Value::Number(1.5)),
@@ -2452,7 +2475,64 @@ mod tests {
       ]);
       // Unmapped, or more options than a command takes.
       for vec in [[3_usize, 16, 3], [99, 16, 99]] {
-         assert_eq!(arguments(vec.as_ptr() as usize), []);
+         assert_eq!(arguments(vec.as_ptr() as usize), Ok(Vec::new()));
+      }
+   }
+
+   /// Text that runs into memory it can't read is none, not its readable start.
+   #[cfg(target_os = "linux")]
+   #[test]
+   fn a_text_read_in_part_is_none() {
+      // SAFETY: plain mapping calls; the pages are unmapped below, and the
+      // write stays in the first.
+      unsafe {
+         let page = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE)).expect("a page size");
+         let pages = libc::mmap(
+            std::ptr::null_mut(),
+            2 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+         );
+         assert_ne!(pages, libc::MAP_FAILED);
+         let last = pages.cast::<u8>().add(page - 4);
+         last.write_bytes(b'a', 4);
+         let guard = pages.cast::<u8>().add(page).cast();
+         assert_eq!(libc::mprotect(guard, page, libc::PROT_NONE), 0);
+
+         let whole = [4, last as usize, 4];
+         assert_eq!(peek_text(whole.as_ptr() as usize, 8).as_deref(), Some("aaaa"));
+         let past = [8, last as usize, 8];
+         assert_eq!(peek_text(past.as_ptr() as usize, 8), None);
+         libc::munmap(pages, 2 * page);
+      }
+   }
+
+   #[test]
+   fn a_text_option_is_measured_in_characters() {
+      let read = |text: &str| {
+         let items = [item("note", [
+            text.len(),
+            text.as_ptr() as usize,
+            text.len(),
+         ])];
+         let vec = [items.len(), items.as_ptr() as usize, items.len()];
+         arguments(vec.as_ptr() as usize)
+      };
+      let longest = "\u{1F3AE}".repeat(MAX_TEXT);
+      assert_eq!(
+         read(&longest),
+         Ok(vec![Argument {
+            name:  "note".to_owned(),
+            value: Value::Text(longest.clone()),
+         }])
+      );
+      for longer in ["a".repeat(MAX_TEXT + 1), format!("{longest}a")] {
+         assert_eq!(
+            read(&longer),
+            Err("note takes at most 6000 characters".to_owned())
+         );
       }
    }
 
