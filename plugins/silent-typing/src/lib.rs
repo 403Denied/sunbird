@@ -153,7 +153,7 @@ struct SilentTyping;
    settings: Options,
    grants: [discord_write],
    description: "Prevents Discord from sending typing indicators",
-   version: "1.3.1",
+   version: "1.3.2",
    author: "mantikafasi, TANK-49",
 )]
 impl Plugin for SilentTyping {
@@ -186,8 +186,10 @@ impl Plugin for SilentTyping {
       }
    }
 
-   async fn setting_changed(_key: OptionsKey, options: Options) {
-      set(options.enabled);
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if matches!(key, OptionsKey::Enabled) {
+         set(options.enabled);
+      }
 
       let shown = BUTTON.with_borrow(|button| button.is_some());
       if options.show_button && !shown {

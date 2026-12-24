@@ -62,3 +62,16 @@ scenario!(stays_off_after_a_restart_once_pressed_off, |app| {
    );
    assert!(app.reports(Routine::Typing));
 });
+
+scenario!(stays_pressed_on_once_the_button_is_hidden, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.setting("enabled").switch(false);
+   app.button(MountSlot::ComposerActions).press();
+   assert!(!app.reports(Routine::Typing));
+
+   app.setting("show_button").switch(false);
+
+   assert!(!app.reports(Routine::Typing));
+});
