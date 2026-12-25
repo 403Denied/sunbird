@@ -3,9 +3,12 @@
 //! GPUI's `TextSystem::resolve_font(&self, font: &Font)` is hooked; on entry,
 //! before its caches, a `gg sans` or `ABC Ginto` family becomes the main font
 //! and `gg sans mono` the code font, so a change shows once text is laid out
-//! again. Families the system can't find fall back to its UI font, as GPUI
-//! does for any font. A plugin's fonts win over the active theme's
-//! `@font-face`s, whose files are handed to GPUI's `TextSystem::add_fonts`.
+//! again. Since 2.0.101989 each window keeps the fonts it looked up by the name
+//! they had before the hook, and asks for those no more, so a change also makes
+//! Discord forget the fonts it looked up. Families the system can't find fall
+//! back to its UI font, as GPUI does for any font. A plugin's fonts win over
+//! the active theme's `@font-face`s, whose files are handed to GPUI's
+//! `TextSystem::add_fonts`.
 
 use std::{
    path::{
@@ -16,6 +19,10 @@ use std::{
       Mutex,
       PoisonError,
       RwLock,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -23,12 +30,32 @@ use std::{
 /// the active theme's.
 static FONTS: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
 static THEME: RwLock<(&'static str, &'static str)> = RwLock::new(("", ""));
+/// Whether a family changed since Discord last forgot the fonts it looked up.
+static STALE: AtomicBool = AtomicBool::new(false);
 
-/// Sets both families, `""` keeping Discord's.
+/// Puts `families` in `slot`, and answers whether that changed one.
+fn put(
+   slot: &RwLock<(&'static str, &'static str)>,
+   families: (&'static str, &'static str),
+) -> bool {
+   let before = std::mem::replace(
+      &mut *slot.write().unwrap_or_else(PoisonError::into_inner),
+      families,
+   );
+   if before != families {
+      STALE.store(true, Ordering::Release);
+   }
+   before != families
+}
+
+/// Sets both families, `""` keeping Discord's. The flush a change asks for
+/// makes Discord look its fonts up again.
 pub fn set(main: &str, mono: &str) {
    let main = crate::gpui::intern_str(main.trim());
    let mono = crate::gpui::intern_str(mono.trim());
-   *FONTS.write().unwrap_or_else(PoisonError::into_inner) = (main, mono);
+   if put(&FONTS, (main, mono)) {
+      crate::mana_theme::request_apply();
+   }
 }
 
 pub fn clear() {
@@ -55,11 +82,7 @@ pub fn set_theme<'a>(faces: impl IntoIterator<Item = (&'a str, &'a str)>) -> (bo
          *slot = crate::gpui::intern_str(family.trim());
       }
    }
-   let before = std::mem::replace(
-      &mut *THEME.write().unwrap_or_else(PoisonError::into_inner),
-      theme,
-   );
-   (before != theme, unknown)
+   (put(&THEME, theme), unknown)
 }
 
 /// Whether `family` is one of Discord's, which a theme's face can make stand
@@ -122,9 +145,11 @@ pub fn load(path: &Path) -> Result<Vec<String>, String> {
 
 /// What became of the font files [`load`] read.
 pub enum Handed {
-   /// None were waiting, or the text system cannot take them this run.
+   /// None were waiting and no family changed, or the text system cannot take
+   /// them this run.
    Nothing,
-   /// The text system took them and cleared its font caches.
+   /// The text system took them and forgot the fonts it looked up, as it does
+   /// for none when only a family changed.
    Taken,
    /// Discord has looked no font up yet: the next flush tries again.
    Later,
@@ -676,6 +701,7 @@ mod hook {
    use super::{
       FONTS,
       Handed,
+      STALE,
       THEME,
    };
    use crate::gpui::SharedString;
@@ -747,10 +773,12 @@ mod hook {
 
    /// Hands `fonts` to the text system as borrowed `Cow`s, in a `Vec` from
    /// Discord's allocator, which frees it. Kept while no font was looked up.
+   /// An empty `Vec` goes too after a family changed, since the text system and
+   /// every window forget the fonts they looked up when it takes one.
    pub(super) fn add(fonts: &mut Vec<&'static [u8]>) -> Handed {
       /// `Cow::Borrowed`, in the capacity word of `Cow::Owned`'s `Vec`.
       const BORROWED: usize = 1 << 63;
-      if fonts.is_empty() {
+      if fonts.is_empty() && !STALE.load(Ordering::Acquire) {
          return Handed::Nothing;
       }
       let system = SYSTEM.load(Ordering::Relaxed);
@@ -758,10 +786,23 @@ mod hook {
       if add.is_some() && system == 0 {
          return Handed::Later;
       }
-      let buffer = add.and_then(|add| Some((add, crate::gpui::host_alloc(fonts.len() * 24, 8)?)));
+      STALE.store(false, Ordering::Release);
+      let buffer = add.and_then(|add| {
+         let buffer = if fonts.is_empty() {
+            std::ptr::dangling_mut::<usize>().cast()
+         } else {
+            crate::gpui::host_alloc(fonts.len() * 24, 8)?
+         };
+         Some((add, buffer))
+      });
       let Some((add, buffer)) = buffer else {
          fonts.clear();
-         return Handed::Nothing;
+         if add.is_none() {
+            return Handed::Nothing;
+         }
+         // The next flush hands over none, which takes no buffer.
+         STALE.store(true, Ordering::Release);
+         return Handed::Later;
       };
       let count = fonts.len();
       for (index, font) in fonts.drain(..).enumerate() {
@@ -775,15 +816,22 @@ mod hook {
          }
       }
       let mut list = [count, buffer as usize, count];
-      // SAFETY: the `TextSystem` `resolve_font` was handed on this thread, and a
-      // `Vec` it owns from here on.
+      // SAFETY: the `TextSystem` `resolve_font` was handed on this thread, and
+      // a `Vec` it owns from here on.
       let error = unsafe { add(system as *const u8, &raw mut list) };
       if !error.is_null() {
          // The `anyhow::Error` is left alone: its vtable is Discord's.
-         log::warn!("desktop fonts: Discord's text system refused a theme's font files");
-         return Handed::Nothing;
+         log::warn!("desktop fonts: Discord's text system refused {count} font files");
+         if count == 0 {
+            return Handed::Nothing;
+         }
+         // It forgot no font then. The next flush asks again without the files.
+         STALE.store(true, Ordering::Release);
+         return Handed::Later;
       }
-      log::info!("desktop fonts: handed {count} font files to the text system");
+      if count > 0 {
+         log::info!("desktop fonts: handed {count} font files to the text system");
+      }
       Handed::Taken
    }
 

@@ -1629,6 +1629,8 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
          }),
          Ordering::Relaxed,
       );
+      // Before the flush, so a change that comes after it keeps its request.
+      PENDING_APPLY.store(false, Ordering::Release);
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
@@ -1652,7 +1654,6 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.active_mode = if hits > 0 { mode } else { base_mode };
       state.patched_installed = hits > 0;
       SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
-      PENDING_APPLY.store(false, Ordering::Release);
       // When Discord switches themes while running, as READY's settings sync
       // does on a build's first start, the table installed here leaves
       // Discord's colors on screen until a flush installs it again.
