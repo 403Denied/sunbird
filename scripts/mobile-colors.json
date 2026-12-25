@@ -1,14 +1,23 @@
 {
    "android-359204": {
       "why": "iOS 358.0, the build the site patches, has byte-identical tables",
+      "web": "web-692354",
       "url": "https://tracker.vendetta.rocks/tracker/download/359204/config.arm64_v8a",
       "sha256": "497b81b5cabbeb76aae9a17b63a4fcf19415045efded77c56171a0319e514334",
       "member": "lib/arm64-v8a/libapp.so"
    },
    "android-359211": {
       "why": "the Android pin, which added 6 slots over 359204's 463",
+      "web": "web-692354",
       "url": "https://tracker.vendetta.rocks/tracker/download/359211/config.arm64_v8a",
       "sha256": "287f15e76cf4da8bb58e9949430354da1cf3a3ad37dc64178f7b43df9aa771ec",
+      "member": "lib/arm64-v8a/libapp.so"
+   },
+   "android-361204": {
+      "why": "the newest Android alpha, which added 12 slots over 359211's 469; 360112 has the same tables",
+      "web": "web-701337",
+      "url": "https://tracker.vendetta.rocks/tracker/download/361204/config.arm64_v8a",
+      "sha256": "083ba4c5c66465a10b24e8062f453c3f87e68ffafd45b553257d6dcbe05fe03d",
       "member": "lib/arm64-v8a/libapp.so"
    }
 }

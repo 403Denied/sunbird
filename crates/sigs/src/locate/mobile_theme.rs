@@ -130,10 +130,11 @@ pub struct ThemeCell {
 ///   which gives the size.
 /// - The cell comes from the accessor, the function that loads the table and
 ///   first calls the cell compare with the `LocalKey`. The compare reads the
-///   cell's three key bytes, its tag and its table pointer.
+///   cell's three key bytes, or four since 361204, its tag and its table
+///   pointer.
 /// - The template is the one record in data with that layout whose pointer is
-///   one of the tables, its tag 0, one key byte that base and the other two
-///   100.
+///   one of the tables, its tag 0, one key byte that base, two 100 and a fourth
+///   0xFF.
 /// - Names come from the guest's own `{name, len, getter}` record tables.
 pub fn color_tables(ix: &Index<'_>) -> Found<ColorTables> {
    if !matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2) {
@@ -171,7 +172,7 @@ pub fn color_tables(ix: &Index<'_>) -> Found<ColorTables> {
       .copied()
       .collect::<Vec<_>>();
    let layout = cell_layout(ix, &table)?;
-   let (template, cell) = template(ix, &table, &mirrors, layout)?;
+   let (template, cell) = template(ix, &table, &mirrors, &layout)?;
    let names = names(ix, size)?;
    Ok(ColorTables {
       table,
@@ -354,11 +355,11 @@ fn same_colors(
 
 /// The cell's layout as its compare function reads it, before the template
 /// tells the base byte from the other two.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Layout {
    key:    usize,
    getter: usize,
-   bytes:  [usize; 3],
+   bytes:  Vec<usize>,
    tag:    usize,
    colors: usize,
 }
@@ -393,7 +394,7 @@ fn cell_layout(ix: &Index<'_>, table: &PointerTable) -> Found<Layout> {
          Some((local, getter, bytes, tag, colors))
       })
       .collect::<Vec<_>>();
-   let [(key, getter, bytes, tag, colors)] = found[..] else {
+   let [(key, getter, ref bytes, tag, colors)] = found[..] else {
       return Err(format!(
          "{} of {} first calls from color table loaders read a theme cell",
          found.len(),
@@ -403,20 +404,20 @@ fn cell_layout(ix: &Index<'_>, table: &PointerTable) -> Found<Layout> {
    Ok(Layout {
       key,
       getter,
-      bytes,
+      bytes: bytes.clone(),
       tag,
       colors,
    })
 }
 
-/// The cell's three key bytes, its tag and its table pointer, as the
+/// The cell's three or four key bytes, its tag and its table pointer, as the
 /// compare function at `compare` reads them through the cell its first call
 /// (the `LocalKey` getter) returns.
 fn compare_reads(
    ix: &Index<'_>,
    compare: usize,
    width: usize,
-) -> Found<([usize; 3], usize, usize)> {
+) -> Found<(Vec<usize>, usize, usize)> {
    let mut steps = ix.func(compare)?.steps();
    // A pre- or post-indexed arm64 load the shared decoder leaves whole moves
    // its base by an amount not worth decoding here.
@@ -462,9 +463,12 @@ fn compare_reads(
       .collect::<Vec<usize>>();
    bytes.sort_unstable();
    bytes.dedup();
-   let bytes = <[usize; 3]>::try_from(bytes)
-      .map_err(|bytes| format!("cell compare {compare:#x} reads {} key bytes", bytes.len()))?;
-   let past = bytes[2];
+   let (3 | 4, Some(&past)) = (bytes.len(), bytes.last()) else {
+      return Err(format!(
+         "cell compare {compare:#x} reads {} key bytes",
+         bytes.len()
+      ));
+   };
    let words = |keep: &dyn Fn(usize, Reg) -> bool| {
       let mut found = loads
          .iter()
@@ -483,14 +487,16 @@ fn compare_reads(
 
 /// The template's pointer word and the cell layout it settles: the one
 /// record in data, laid out as `layout`, whose pointer is a table of `table`,
-/// whose tag is 0, and whose key bytes are that table's base and twice 100.
+/// whose tag is 0, and whose key bytes are that table's base, twice 100 and, on
+/// builds with a fourth, 0xFF, which leaves it unset.
 fn template(
    ix: &Index<'_>,
    table: &PointerTable,
    mirrors: &[PointerTable],
-   layout: Layout,
+   layout: &Layout,
 ) -> Found<(Template, ThemeCell)> {
-   const DEFAULT: u8 = 100;
+   const DEFAULT: usize = 100;
+   const UNSET: usize = 0xFF;
    let image = ix.image;
    let width = image.pointer_width;
    let tables = std::iter::once(table)
@@ -509,31 +515,26 @@ fn template(
          if image.read_usize(record + layout.tag) != Some(0) {
             continue;
          }
-         let bytes = layout.bytes.map(|offset| {
-            image
-               .read(record + offset, 1)
-               .and_then(|byte| byte.first().copied())
-         });
-         let at_base = layout
-            .bytes
-            .iter()
-            .zip(bytes)
-            .filter(|&(_, byte)| byte.map(usize::from) == Some(base))
-            .map(|(&offset, _)| offset)
-            .collect::<Vec<usize>>();
-         let defaults = bytes.iter().filter(|&&byte| byte == Some(DEFAULT)).count();
-         if let [at] = at_base[..]
-            && defaults == 2
+         let holding = |value: usize| {
+            layout
+               .bytes
+               .iter()
+               .copied()
+               .filter(|offset| {
+                  image
+                     .read(record + offset, 1)
+                     .is_some_and(|byte| usize::from(byte[0]) == value)
+               })
+               .collect::<Vec<usize>>()
+         };
+         if let ([at], [saturation, contrast]) = (&holding(base)[..], &holding(DEFAULT)[..])
+            && holding(UNSET).len() + 3 == layout.bytes.len()
          {
-            found.push((slot, base, at));
+            found.push((slot, base, *at, *saturation, *contrast));
          }
       }
    }
-   let (slot, base, at) = one("theme cell template", &found)?;
-   let mut rest = layout.bytes.into_iter().filter(|&offset| offset != at);
-   let (Some(saturation), Some(contrast)) = (rest.next(), rest.next()) else {
-      return Err("theme cell template has no saturation and contrast".to_owned());
-   };
+   let (slot, base, at, saturation, contrast) = one("theme cell template", &found)?;
    Ok((Template { slot, base }, ThemeCell {
       key: layout.key,
       getter: layout.getter,

@@ -64,7 +64,7 @@ fn refuses_another_slot_count() {
    }
    let err = SlotMap::validate(slots().len() + 1, &anchors(), refs(&tables)).unwrap_err();
    assert!(
-      matches!(err, Mismatch::SlotCount { found: 470, .. }),
+      matches!(err, Mismatch::SlotCount { found: 482, .. }),
       "{err}"
    );
 }
@@ -77,7 +77,7 @@ fn refuses_a_short_table() {
    assert!(
       matches!(err, Mismatch::TableLength {
          base: Base::Midnight,
-         found: 468,
+         found: 480,
          ..
       }),
       "{err}"
@@ -147,7 +147,7 @@ fn tolerates_a_few_recolors_and_refuses_a_shifted_list() {
    let err = SlotMap::validate(slots().len(), &anchors(), refs(&shifted)).unwrap_err();
    let Mismatch::Fingerprint {
       matched,
-      checked: 454,
+      checked: 466,
       required,
    } = err
    else {
