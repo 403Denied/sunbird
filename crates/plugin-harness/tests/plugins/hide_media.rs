@@ -86,13 +86,16 @@ scenario!(
       for _ in 0..9 {
          assert!(app.edited().unwrap().files().is_empty());
       }
+      // The delayed cache flush check reads the keys again. On a busy
+      // builder it can run before the first draw, so include it every time.
+      app.wait_until("the cache recheck", |app| app.message_queries() - before >= 4);
       for id in [1, 2, 65] {
          assert_eq!(app.decorations(Decoration::MessageContent, id).len(), 1);
       }
       for id in 66..80 {
          assert!(app.decorations(Decoration::MessageContent, id).is_empty());
       }
-      assert_eq!(app.message_queries() - before, 3);
+      assert_eq!(app.message_queries() - before, 4);
    }
 );
 
