@@ -1085,11 +1085,13 @@ pub const POSTER_CONTEXT_CAP: usize = 0x400;
 /// Window, &mut App) -> AnyElement>`, into an unplayed video's play cover.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PosterStar {
-   /// Where the runtime adds the star to the node the renderer names
-   /// `attachment-play-cover`, a call returning that node: the last
-   /// `child(cover, node)` where the renderer adds the poster image and play
-   /// overlay to the cover after naming it (a star added before them paints
-   /// under the image), else the naming call `(node, id, len)` itself.
+   /// Where the runtime adds the star to the node over the unplayed video, a
+   /// call returning that node. Where the renderer names it
+   /// `attachment-play-cover`, that is the last `child(cover, node)` where the
+   /// renderer adds the poster image and play overlay to the cover after
+   /// naming it (a star added before them paints under the image), else the
+   /// naming call `(node, id, len)` itself. Where only the play button has
+   /// that name, it is the call adding the button.
    pub cover:        usize,
    /// `() -> node`, a fresh node.
    pub node_new:     usize,
@@ -1311,7 +1313,7 @@ fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize)
       .filter_map(|helper| {
          let body = Body::at(ix, abi, helper)?;
          let flow = body.flow(ix);
-         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
+         over_video(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
       })
       .collect::<Vec<_>>();
    if sites.is_empty() {
@@ -1366,6 +1368,23 @@ fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize
          .find_map(|calls| only(made(calls), "play cover ids").ok())
          .ok_or(err)
    })
+}
+
+/// The helper of 2.0.101321 names only the play button and adds it to a node
+/// over the whole video. A star on the button would take the clicks that play
+/// the video, so it goes in that node. Without one, see [`cover`].
+fn over_video(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
+   let own = cover(body, flow, id)?;
+   let button = flow.calls[id].int(0);
+   let adds = flow.calls[id + 1..]
+      .iter()
+      .filter(|c| c.int(1) == button && c.int(0) != button && matches!(c.int(0), Some(Val::Ret(_))))
+      .map(|c| body.code[c.index].ip())
+      .collect::<Vec<_>>();
+   if adds.is_empty() {
+      return Ok(own);
+   }
+   at_usize(only(adds, "nodes holding the play button")?)
 }
 
 /// The cover's last `child(cover, node)`: of the calls on the cover's handle
@@ -1842,8 +1861,10 @@ fn item_stride(ix: &Index<'_>, abi: Abi, build: Func<'_>) -> Found<usize> {
 mod tests {
    use super::{
       Abi,
+      Body,
       fallback_tag,
       gif_size,
+      over_video,
       validate_ranges,
    };
    use crate::index::{
@@ -1875,6 +1896,30 @@ mod tests {
       };
       assert_eq!(find(0x20), Ok(7));
       assert!(find(0x28).is_err());
+   }
+
+   #[test]
+   fn poster_star_goes_in_the_node_holding_the_play_button() {
+      let find = |child| {
+         let code = vec![
+            0xC3, 0xC3, 0xC3, // node, id and child
+            0xE8, 0xF8, 0xFF, 0xFF, 0xFF, // call node
+            0x48, 0x89, 0xC3, // mov rbx, rax
+            0x48, 0x89, 0xC7, // mov rdi, rax
+            0xE8, 0xEE, 0xFF, 0xFF, 0xFF, // call id
+            0xE8, 0xE8, 0xFF, 0xFF, 0xFF, // call node
+            0x48, 0x89, 0xC7, // mov rdi, rax
+            0x48, 0x89, child, // mov rsi, the child
+            0xE8, 0xDF, 0xFF, 0xFF, 0xFF, // call child
+            0xC3,
+         ];
+         let image = macho(code, &[1, 1, 1, 1]);
+         let ix = Index::new(&image, Isa::X86_64 { win64: false });
+         let body = Body::at(&ix, Abi::of(ix.isa).unwrap(), BASE + 3).unwrap();
+         over_video(&body, &body.flow(&ix), 1)
+      };
+      assert_eq!(find(0xDE), Ok(BASE + 30)); // rbx, the named node
+      assert_eq!(find(0xC6), Ok(BASE + 14)); // rax, another
    }
 
    #[test]
